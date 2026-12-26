@@ -1,0 +1,39 @@
+# Data sources and attribution
+
+The MIT Licence in `LICENSE` covers this project's application code. It does
+not replace the licences or terms for the data and third-party components
+below.
+
+## Hyderabad bus timetable
+
+- Bus stops, routes, patterns, frequencies, and timetable information come
+  from the official TGSRTC Hyderabad city open-data GTFS feed, published via
+  Open Data Telangana and served by the reclaim.city transit API:
+  <https://api.reclaim.city/transit/v1>
+- `src/standalone/gtfs-data.ts` is a compact bundled snapshot of that feed
+  (feed version `20260201`, valid 2026-02-01 to 2031-02-01), downloaded on
+  26 December 2026 from the India_GTFS mirror:
+  <https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/telangana/hyderabad/bus.zip>
+- The official producer copy is listed by Open Data Telangana:
+  <https://data.opencity.in/dataset/88e2d145-7ec6-4666-88dd-6cf18b18312e/resource/1b0d18bb-b2fb-4a79-8ed0-1e071da5790c/download/telangana_opendata_gtfs_tgsrtc_08_february_2026.zip>
+
+Timetable information can change. Check local stop information before
+travelling, and allow extra time for traffic and service changes. This
+project is not affiliated with or endorsed by TGSRTC.
+
+## Maps and road tracing
+
+- Map data © OpenStreetMap contributors, available under the Open Database
+  Licence (ODbL): <https://www.openstreetmap.org/copyright>
+- Route lines are traced along roads using OSRM on OpenStreetMap data via the
+  FOSSGIS routing server: <https://routing.openstreetmap.de/>
+- The interactive map is rendered with Leaflet, © Vladimir Agafonkin and
+  Leaflet contributors, under the BSD 2-Clause Licence.
+
+## Fonts and libraries
+
+- Nunito is distributed through Fontsource under the SIL Open Font Licence.
+- React, React DOM, TanStack Query, Lucide, Zod, Vite, Tailwind CSS, and the
+  other JavaScript dependencies remain under their respective open-source
+  licences. See `package.json`, `package-lock.json`, and each package's
+  licence file after installation.

@@ -1,1 +1,148 @@
-this is read me
+# Hyderabad Bus Navigator
+
+A phone-first web app for Hyderabad's TGSRTC city bus network. Enter where you are and where you want to go; it tells you which bus to take, which stop to wait at, where to change, and where to get down.
+
+![Hyderabad Bus Navigator icon](public/icons/icon.svg)
+
+## What it does
+
+- **Plan** — direct buses first, then sensible one/two-change journeys, with the exact boarding stop, alternative buses on the same stretch, stop-by-stop directions, and a road-traced route map.
+- **Nearby** — bus stops around your current location within a 0–3 km radius, with walking distance and the routes serving each stop.
+- **Routes** — look up any route number to see every stop in each direction on a line diagram and map.
+- **Stop alerts** — start alerts for a journey (or after boarding a bus) and the app tracks your location, warns you one stop before yours, and tells you when to get down with sound, voice, and vibration. The live navigator is a compact card on a pitch-black screen to save OLED battery.
+- **Works through data outages** — a bundled copy of the official TGSRTC timetable answers planning, nearby stops, route lookup, and frequencies even when the live bus-data service is unreachable.
+
+Times are timetable-based, not live bus tracking. Ride times are estimates from route distance at typical city-bus speeds.
+
+## Download and run it
+
+You need [Node.js](https://nodejs.org/) 20.19 or newer (22 LTS recommended), which includes npm. Git is optional.
+
+### Option A — Download ZIP from GitHub
+
+1. Open this repository on GitHub.
+2. Click the green **Code** button, then **Download ZIP**.
+3. Unzip the downloaded file.
+4. Open a terminal inside the unzipped `hyderabad-bus-navigator` folder.
+5. Install dependencies and start the app:
+
+   ```bash
+   npm ci
+   npm run dev
+   ```
+
+6. Open the local address Vite prints — normally <http://localhost:5173>.
+
+### Option B — Clone with Git
+
+```bash
+git clone https://github.com/Rashblaster25/hyderabad-bus-navigator.git
+cd hyderabad-bus-navigator
+npm ci
+npm run dev
+```
+
+Then open <http://localhost:5173>.
+
+Stop the development server at any time with `Ctrl+C`.
+
+## Build the production app
+
+```bash
+npm run build
+npm run preview
+```
+
+`npm run build` type-checks the project and writes the finished static app to `dist/`. `npm run preview` serves that build locally, normally at <http://localhost:4173>.
+
+The contents of `dist/` can be deployed to any static HTTPS host. There is no application server or database to run: journey planning happens in the browser, saved places and recent journeys stay in that browser's local storage, and the timetable is bundled with the app.
+
+## Put it on your phone's home screen
+
+The app is an installable PWA. For location, stop alerts, and installation to work properly, open it from an **HTTPS** address (or `localhost` on the same device).
+
+### Easiest: deploy with GitHub Pages
+
+This repository includes a manual GitHub Pages workflow.
+
+1. On GitHub, open **Settings → Pages**.
+2. Under **Build and deployment → Source**, choose **GitHub Actions**.
+3. Open the **Actions** tab, select **Deploy to GitHub Pages**, and click **Run workflow**.
+4. When it finishes, open the Pages URL shown by the workflow — normally `https://Rashblaster25.github.io/hyderabad-bus-navigator/`.
+5. Open that URL on your phone and add it to the home screen:
+   - **iPhone (Safari):** tap **Share → Add to Home Screen → Add**.
+   - **Android (Chrome):** tap the **⋮** menu → **Install app** (or **Add to Home screen**), then confirm.
+
+### Try it from your computer first
+
+With the phone and computer on the same Wi-Fi network:
+
+```bash
+npm run dev
+```
+
+Vite prints both a local URL and a network URL. Open the network URL on the phone to try the interface. Note that browsers usually block geolocation, service workers, and PWA installation on plain-HTTP network addresses, so use the HTTPS deployment above for “use my location”, stop alerts, and home-screen installation.
+
+## Using stop alerts
+
+1. Plan a journey and tap **Notify me when to get down**, or open a route, tap your stop, and choose the notify option after boarding.
+2. Allow location access when the browser asks.
+3. Keep the app open while riding. A web app cannot track your location after it is closed.
+4. **Ring** controls sound and spoken announcements. **Alert** controls vibration.
+5. Tap **Deboarded** when you get down.
+
+If the page reloads mid-ride, the active ride is restored from local storage and tracking resumes.
+
+## Data and privacy
+
+- No account, sign-in, analytics, or application server.
+- Saved places, recent journeys, recent route searches, alert preferences, and an in-progress ride are stored only in your browser.
+- When available, the app requests timetable/search data from the reclaim.city transit API and road geometry from OSRM. Map tiles come from OpenStreetMap.
+- A bundled TGSRTC timetable snapshot is included so core planning still works if the live service is down.
+- Your location is used in the browser for nearby stops and stop alerts; it is not stored in this repository or sent to an app server.
+
+See [DATA-ATTRIBUTION.md](DATA-ATTRIBUTION.md) for sources and attribution.
+
+## Project structure
+
+```text
+.
+├── public/                 PWA manifest, service worker, and icons
+├── src/
+│   ├── App.tsx             Plan / Nearby / Routes UI and stop alerts
+│   ├── api.ts              Typed in-browser action client
+│   ├── components/         Leaflet map and safe-area components
+│   └── standalone/
+│       ├── actions.ts      Journey-planning engine
+│       ├── local-gtfs.ts   Offline timetable queries
+│       ├── gtfs-data.ts    Bundled compact TGSRTC timetable
+│       └── runtime.ts      Browser-local saved places and recents
+├── index.html
+├── package.json
+└── vite.config.ts
+```
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `npm ci` | Install the exact dependency versions in `package-lock.json` |
+| `npm run dev` | Start the development server |
+| `npm run typecheck` | Run TypeScript checks |
+| `npm run build` | Type-check and build the production app into `dist/` |
+| `npm run preview` | Serve the production build locally |
+
+## Troubleshooting
+
+- **`npm: command not found`** — install Node.js 20.19+ or 22 LTS, then reopen the terminal.
+- **Port already in use** — stop the other server, or run `npm run dev -- --port 5174` and open that port instead.
+- **Location does not work** — use HTTPS or `localhost`, allow location permission for the site, and make sure device location services are on.
+- **Map tiles do not load** — check the internet connection. The station list still works without the map.
+- **A place is not found** — pick a stop from the suggestions while typing, or try a nearby area/landmark name.
+- **Alerts are silent** — check the Ring toggle, media volume, and silent mode; keep the app open while riding.
+
+## Licence
+
+The application code is available under the [MIT Licence](LICENSE). Bus timetable data, map data, routing data, fonts, and third-party libraries remain under their respective licences — see [DATA-ATTRIBUTION.md](DATA-ATTRIBUTION.md).
+
+This is an independent project and is not affiliated with or endorsed by TGSRTC.
