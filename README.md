@@ -2,11 +2,12 @@
 
 A phone-first web app for Hyderabad's TGSRTC city bus network. Enter where you are and where you want to go; it tells you which bus to take, which stop to wait at, where to change, and where to get down.
 
-![Transit logo](src/assets/logo.png)
+<img src="src/assets/emblem.png" alt="Transit emblem — a T made of green, yellow and red route lines with stop dots, on black" width="160">
 
 ## What it does
 
 - **Transit loading screen** — the app opens on the Transit logo (green route lines with stop dots on black) for about a second, then fades into the planner; tap to skip it.
+- **Transit emblem icon** — the T emblem (green, yellow and red route lines with stop dots on black) is the home-screen, PWA and favicon icon, so it stays readable at small sizes where the full wordmark would not.
 - **Plan** — direct buses first, then sensible one/two-change journeys, with the exact boarding stop, alternative buses on the same stretch, stop-by-stop directions, and a road-traced route map.
 - **Nearby** — bus stops around your current location within a 0–3 km radius, with walking distance and the routes serving each stop.
 - **Routes** — look up any route number to see every stop in each direction on a line diagram and map.

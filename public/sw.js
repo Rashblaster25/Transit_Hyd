@@ -1,9 +1,13 @@
-const CACHE_NAME = "hyderabad-bus-navigator-v1";
+const CACHE_NAME = "hyderabad-bus-navigator-v2";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
-  "./icons/icon.svg",
+  "./icons/apple-touch-icon.png",
+  "./icons/favicon-32.png",
+  "./icons/icon-192.png",
+  "./icons/icon-512.png",
+  "./icons/icon-maskable-512.png",
 ];
 
 self.addEventListener("install", (event) => {
