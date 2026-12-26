@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Hyderabad Bus Navigator">
+  <rect width="512" height="512" rx="96" fill="#06382a"/>
+  <path d="M92 318c0-76 8-132 24-168 7-16 24-26 45-26h190c24 0 44 10 59 30l28 38c12 16 18 35 18 57v69c0 24-18 42-42 42H134c-24 0-42-18-42-42Z" fill="#f7b955"/>
+  <path d="M124 154h62v72h-62zM202 154h62v72h-62zM280 154h58v72h-58z" fill="#cfe7dc"/>
+  <path d="M354 154h18c10 0 19 5 25 13l25 34c5 7 8 16 8 25h-76z" fill="#cfe7dc"/>
+  <rect x="92" y="252" width="364" height="28" fill="#0da678"/>
+  <rect x="354" y="238" width="52" height="122" rx="8" fill="#0b6b4d"/>
+  <rect x="364" y="250" width="32" height="58" rx="5" fill="#cfe7dc"/>
+  <circle cx="164" cy="366" r="43" fill="#042a1f"/>
+  <circle cx="164" cy="366" r="18" fill="#ffffff"/>
+  <circle cx="356" cy="366" r="43" fill="#042a1f"/>
+  <circle cx="356" cy="366" r="18" fill="#ffffff"/>
+  <circle cx="438" cy="306" r="10" fill="#fff3cf"/>
+</svg>
