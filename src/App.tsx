@@ -3192,8 +3192,12 @@ export function App() {
                   />
 
                   <ol className="relative mt-5">
+                    {/* Line centre = circle centre: rows are px-1 (4px) and
+                        every circle sits in a fixed w-6 slot, so its centre
+                        is 4 + 12 = 16px; a 3px line centred there starts at
+                        14.5px. Keep these three numbers in step. */}
                     <span
-                      className="absolute bottom-4 left-[11px] top-3 w-[3px] rounded-full bg-white/85"
+                      className="absolute bottom-4 left-[14.5px] top-3 w-[3px] rounded-full bg-white/85"
                       aria-hidden
                     />
                     {dir.stops.map((s, i) => (
@@ -3204,16 +3208,17 @@ export function App() {
                           routeStopSel === i ? "bg-white/10" : ""
                         }`}
                       >
-                        <span
-                          className={`z-10 shrink-0 rounded-full ${
-                            routeStopSel === i
-                              ? "h-6 w-6 bg-[var(--signal)] ring-[3px] ring-white"
-                              : i === 0 || i === dir.stops.length - 1
-                                ? "h-6 w-6 bg-white"
-                                : "ml-[5px] h-3.5 w-3.5 bg-[#06382a] ring-[3px] ring-white"
-                          }`}
-                          aria-hidden
-                        />
+                        <span className="z-10 flex w-6 shrink-0 items-center justify-center" aria-hidden>
+                          <span
+                            className={`shrink-0 rounded-full ${
+                              routeStopSel === i
+                                ? "h-6 w-6 bg-[var(--signal)] ring-[3px] ring-white"
+                                : i === 0 || i === dir.stops.length - 1
+                                  ? "h-6 w-6 bg-white"
+                                  : "h-3.5 w-3.5 bg-[#06382a] ring-[3px] ring-white"
+                            }`}
+                          />
+                        </span>
                         <button
                           type="button"
                           aria-label={`Spot ${s.name} on the map`}
