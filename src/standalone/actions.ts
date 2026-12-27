@@ -47,6 +47,7 @@ import {
   localStopsNear,
   type LocalPattern,
 } from "./local-gtfs";
+import { boardHint, duplicateHints } from "./landmark";
 
 const API = "https://api.reclaim.city/transit/v1";
 const SYSTEM = "hyderabad";
@@ -438,6 +439,10 @@ const legSchema = z.object({
   bus: z.string().nullable(),
   towards: z.string().nullable(),
   board: z.string().nullable(),
+  /** Landmark sub-label telling this boarding stop apart from its
+   *  same-name twin across the road ("opposite Indian Oil petrol
+   *  pump"), when one honestly can. Null otherwise — see landmark.ts. */
+  boardHint: z.string().nullable(),
   boardLat: z.number().nullable(),
   boardLon: z.number().nullable(),
   alight: z.string().nullable(),
@@ -492,9 +497,18 @@ const optionSchema = z.object({
 
 type JourneyOption = z.infer<typeof optionSchema>;
 
+function legBoardHint(
+  board: string | null,
+  lat: number | null,
+  lon: number | null,
+): string | null {
+  return board && lat !== null && lon !== null ? boardHint(board, lat, lon) : null;
+}
+
 function walkLeg(role: string, m: number): Leg {
   return {
-    kind: "walk", bus: null, towards: null, board: null, boardLat: null, boardLon: null,
+    kind: "walk", bus: null, towards: null, board: null, boardHint: null,
+    boardLat: null, boardLon: null,
     alight: null, alightLat: null, alightLon: null, stops: null, everyMin: null,
     rideMin: null, alsoWorks: [], walkMin: walkMinFor(m), walkM: m, walkRole: role,
     serviceFirstMin: null, serviceLastMin: null, path: [],
@@ -530,7 +544,9 @@ function directOption(group: DirectRoute[]): JourneyOption {
   }
   legs.push({
     kind: "bus", bus: primary.route, towards: primary.towards,
-    board: primary.board, boardLat: primary.boardLat, boardLon: primary.boardLon,
+    board: primary.board,
+    boardHint: legBoardHint(primary.board, primary.boardLat, primary.boardLon),
+    boardLat: primary.boardLat, boardLon: primary.boardLon,
     alight: primary.alight, alightLat: primary.alightLat, alightLon: primary.alightLon,
     stops: primary.stops, everyMin: primary.everyMin, rideMin: primary.rideMin,
     alsoWorks: displayRoutes.slice(1).map((r) => r.route),
@@ -754,6 +770,7 @@ function busLegFromRide(ride: PatternRide): Leg {
     bus: ride.pattern.route,
     towards: ride.pattern.towards,
     board: boardStop?.name ?? null,
+    boardHint: legBoardHint(boardStop?.name ?? null, boardStop?.lat ?? null, boardStop?.lon ?? null),
     boardLat: boardStop?.lat ?? null,
     boardLon: boardStop?.lon ?? null,
     alight: alightStop?.name ?? null,
@@ -1331,7 +1348,8 @@ export const Actions = {
             walkTotal += wm;
             if (wm > 0) {
               legs.push({
-                kind: "walk", bus: null, towards: null, board: null, boardLat: null, boardLon: null,
+                kind: "walk", bus: null, towards: null, board: null, boardHint: null,
+                boardLat: null, boardLon: null,
                 alight: null, alightLat: null, alightLon: null, stops: null, everyMin: null,
                 rideMin: null, alsoWorks: [], walkMin: wm, walkM: num(leg.walk_m),
                 walkRole: str(leg.role),
@@ -1354,6 +1372,7 @@ export const Actions = {
           rideTotal += rideMin;
           legs.push({
             kind: "bus", bus, towards: str(leg.towards), board,
+            boardHint: legBoardHint(board, bc?.lat ?? null, bc?.lon ?? null),
             boardLat: bc?.lat ?? null, boardLon: bc?.lon ?? null, alight,
             alightLat: ac?.lat ?? null, alightLon: ac?.lon ?? null,
             stops, everyMin, rideMin,
@@ -1497,6 +1516,10 @@ export const Actions = {
       landmark: z.string().nullable(),
       stops: z.array(z.object({
         name: z.string(),
+        /** Sub-label telling same-name duplicates in this list apart
+         *  ("opposite Indian Oil petrol pump", "Stop A"). Null when
+         *  the name is unique in the list. */
+        hint: z.string().nullable(),
         lat: z.number().nullable(),
         lon: z.number().nullable(),
         walkM: z.number().nullable(),
@@ -1506,9 +1529,8 @@ export const Actions = {
       })),
     }),
     async handler(_ctx, args) {
-      const offline = () => ({
-        landmark: null,
-        stops: localNearby(args.lat, args.lon, args.radiusM).map((s) => {
+      const offline = () => {
+        const stops = localNearby(args.lat, args.lon, args.radiusM).map((s) => {
           const walkM = Math.round(s.distM * 1.25);
           return {
             name: s.name,
@@ -1519,8 +1541,13 @@ export const Actions = {
             routes: s.routes,
             routesCount: s.routesCount,
           };
-        }),
-      });
+        });
+        const hints = duplicateHints(stops);
+        return {
+          landmark: null,
+          stops: stops.map((s, i) => ({ ...s, hint: hints[i] ?? null })),
+        };
+      };
       // Centre lookup first, uncaught: if the live service is down this
       // fails once and the bundled timetable answers, instead of every
       // ring point timing out and the empty merge reading as "0 stops".
@@ -1603,9 +1630,11 @@ export const Actions = {
         const local = offline();
         if (local.stops.length > 0) return local;
       }
+      const shown = stops.slice(0, 40).map(({ distM: _distM, ...rest }) => rest);
+      const hints = duplicateHints(shown);
       return {
         landmark: str(near.landmark),
-        stops: stops.slice(0, 40).map(({ distM: _distM, ...rest }) => rest),
+        stops: shown.map((s, i) => ({ ...s, hint: hints[i] ?? null })),
       };
     },
   }),

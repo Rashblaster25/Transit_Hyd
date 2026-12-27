@@ -27,6 +27,11 @@ project is not affiliated with or endorsed by TGSRTC.
   Licence (ODbL): <https://www.openstreetmap.org/copyright>
 - Route lines are traced along roads using OSRM on OpenStreetMap data via the
   FOSSGIS routing server: <https://routing.openstreetmap.de/>
+- `src/standalone/landmark-data.ts` is a precomputed snapshot of named
+  OpenStreetMap places near duplicate-name bus stops (petrol pumps, hospitals,
+  schools, malls, …), fetched from the Overpass API on 27 December 2026 and
+  scored by `scripts/precompute-landmarks.mjs`, so the app can label twin
+  stops "opposite …" / "beside …" / "near …". Same ODbL terms as above.
 - The interactive map is rendered with Leaflet, © Vladimir Agafonkin and
   Leaflet contributors, under the BSD 2-Clause Licence.
 
