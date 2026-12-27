@@ -3,9 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "./components/SafeAreaTopScrim";
 import { MapViewer } from "./components/MapViewer";
 import {
-  ArrowRight, Bell, BellRing, Bus, Check, ChevronDown,
-  Footprints, LocateFixed, MapPin, Navigation, Repeat, Route as RouteIcon,
-  Search, Star, Trash2, Vibrate, X,
+  ArrowRight, Bell, BellRing, Bus, Check, ChevronDown, Clock,
+  Footprints, LocateFixed, MapPin, MoonStar, Navigation, Repeat, Route as RouteIcon,
+  Search, Star, Sunrise, Trash2, Vibrate, X,
 } from "lucide-react";
 import type { ActionMap as Actions } from "./standalone/actions";
 import { api, type ApiResponse } from "./api";
@@ -58,6 +58,132 @@ function fmtEvery(everyMin: number | null): string {
   if (everyMin <= 3) return "every couple of minutes";
   if (everyMin >= 55) return "about once an hour";
   return `every ~${Math.round(everyMin)} min`;
+}
+
+/* ---------------- Service window notice ----------------
+   No full timetable: just a heads-up near the edges of the service
+   day, from the route's first/last bus at the boarding stop.
+   Within an hour before the first bus: "Service starts in X mins".
+   Earlier than that (small hours): the start time. Within an hour
+   before the last bus: "Service ends in X mins". After it: service
+   has ended and when it resumes. Mid-day: nothing. Bus times are
+   IST, so "now" is read in Asia/Kolkata whatever the device zone. */
+
+function fmtClockMin(min: number): string {
+  const m = ((Math.round(min) % 1440) + 1440) % 1440;
+  const h = Math.floor(m / 60);
+  const suffix = h >= 12 ? "pm" : "am";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${String(m % 60).padStart(2, "0")} ${suffix}`;
+}
+
+function istNowMin(): number {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date());
+  const h = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
+  const m = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+  return h * 60 + m;
+}
+
+type ServiceNoticeKind = "starts-soon" | "starts" | "ends-soon" | "ended";
+
+function serviceNotice(
+  firstMin: number | null,
+  lastMin: number | null,
+  nowMin: number,
+  boardLabel: string,
+): { kind: ServiceNoticeKind; headline: string; detail: string } | null {
+  if (firstMin === null) return null;
+  const last = lastMin !== null && lastMin > firstMin ? lastMin : null;
+  const from = boardLabel ? ` ${boardLabel}` : "";
+  // Inside a service window (today's, or yesterday's after-midnight
+  // tail): only speak up in the last hour.
+  if (last !== null) {
+    for (const shift of [-1440, 0]) {
+      if (nowMin >= firstMin + shift && nowMin < last + shift) {
+        const endsIn = last + shift - nowMin;
+        if (endsIn > 60) return null;
+        return {
+          kind: "ends-soon",
+          headline: `Service ends in ${Math.max(1, Math.round(endsIn))} mins`,
+          detail: `Last bus ~${fmtClockMin(last)}${from}`,
+        };
+      }
+    }
+  }
+  // Next first bus after now (today's, or tomorrow's).
+  const nextFirst = nowMin < firstMin ? firstMin : firstMin + 1440;
+  const startsIn = nextFirst - nowMin;
+  if (startsIn <= 60) {
+    return {
+      kind: "starts-soon",
+      headline: `Service starts in ${Math.max(1, Math.round(startsIn))} mins`,
+      detail: `First bus ~${fmtClockMin(firstMin)}${from}`,
+    };
+  }
+  if (nowMin < firstMin) {
+    // Small hours, after yesterday's last bus: say it has ended.
+    if (nowMin < 180 && last !== null && last < 1440) {
+      return {
+        kind: "ended",
+        headline: "Service has ended for tonight",
+        detail: `Last bus was ~${fmtClockMin(last)}${from} · resumes ~${fmtClockMin(firstMin)}`,
+      };
+    }
+    return {
+      kind: "starts",
+      headline: `Service starts at ~${fmtClockMin(firstMin)}`,
+      detail: `First bus${from} · in about ${fmtDuration(Math.round(startsIn))}`,
+    };
+  }
+  if (last !== null && nowMin >= last) {
+    return {
+      kind: "ended",
+      headline: "Service has ended for today",
+      detail: `Last bus was ~${fmtClockMin(last)}${from} · resumes tomorrow ~${fmtClockMin(firstMin)}`,
+    };
+  }
+  return null;
+}
+
+function ServiceNotice({
+  firstMin, lastMin, boardLabel,
+}: {
+  firstMin: number | null;
+  lastMin: number | null;
+  boardLabel: string;
+}) {
+  const [nowMin, setNowMin] = useState(istNowMin);
+  useEffect(() => {
+    const id = setInterval(() => setNowMin(istNowMin()), 30_000);
+    return () => clearInterval(id);
+  }, []);
+  const notice = serviceNotice(firstMin, lastMin, nowMin, boardLabel);
+  if (!notice) return null;
+  const Icon =
+    notice.kind === "starts" || notice.kind === "starts-soon"
+      ? Sunrise
+      : notice.kind === "ends-soon"
+        ? Clock
+        : MoonStar;
+  return (
+    <div
+      role="status"
+      className="mt-3 flex items-start gap-2.5 rounded-2xl bg-[var(--signal)]/15 px-3.5 py-3 text-left ring-1 ring-[var(--signal)]/45"
+    >
+      <Icon size={19} strokeWidth={2.5} aria-hidden className="mt-0.5 shrink-0 text-[var(--signal)]" />
+      <p className="min-w-0 leading-snug">
+        <strong className="font-display font-extrabold tracking-tight text-[var(--text)]">
+          {notice.headline}
+        </strong>{" "}
+        <span className="tnum text-sm font-medium text-[var(--dim)]">{notice.detail}</span>
+      </p>
+    </div>
+  );
 }
 
 function walkDirectionsUrl(lat: number, lon: number): string {
@@ -1529,14 +1655,26 @@ function JourneyMap({ plan, option }: { plan: Plan; option: Option }) {
       />
       {/* The journey as a metro line diagram: stations on a line, in
           order, scrollable sideways the way the bus travels. Tapping a
-          station spots it on the map above. */}
+          station spots it on the map above. Every station gets an equal
+          column (at least 5.75rem, growing to fill the card when there
+          is room), so the line can end exactly at the first and last
+          station centres — half a column in from each end — instead of
+          running on past the final stop. The equal top/bottom padding
+          keeps the circles' rings clear of the scroll box edge. */}
       <div
-        className="no-scrollbar -mx-1 mt-4 overflow-x-auto px-1 pb-1"
+        className="no-scrollbar mt-2 overflow-x-auto"
         aria-label="Stations in order"
       >
-        <div className="relative flex min-w-full">
+        <div
+          className="relative flex px-2 py-2.5"
+          style={{ width: `max(100%, calc(${stations.length} * 5.75rem + 1rem))` }}
+        >
           <span
-            className="absolute left-8 right-8 top-[9px] h-[3px] rounded-full bg-white/70"
+            className="absolute top-[calc(0.625rem+8.5px)] h-[3px] rounded-full bg-white/70"
+            style={{
+              left: `calc(0.5rem + (100% - 1rem) / ${stations.length * 2})`,
+              right: `calc(0.5rem + (100% - 1rem) / ${stations.length * 2})`,
+            }}
             aria-hidden
           />
           {stations.map((s, i) => {
@@ -1548,22 +1686,21 @@ function JourneyMap({ plan, option }: { plan: Plan; option: Option }) {
                 aria-pressed={selected === i}
                 aria-label={`Spot ${s.name} on the map`}
                 onClick={() => setSelected(i)}
-                className="group relative flex w-[4.6rem] shrink-0 flex-col items-center px-0.5 pt-0 text-center"
+                className="group relative flex flex-[1_0_5.75rem] flex-col items-center px-1.5 text-center"
               >
-                <span
-                  className={`relative z-10 flex items-center justify-center rounded-full transition-transform group-active:scale-90 ${
-                    selected === i
-                      ? "h-5 w-5 bg-[var(--signal)] ring-[3px] ring-white"
-                      : s.kind === "wait" || s.kind === "change"
+                <span className="flex h-5 items-center justify-center" aria-hidden>
+                  <span
+                    className={`relative z-10 rounded-full transition-transform group-active:scale-90 ${
+                      selected === i || s.kind === "wait" || s.kind === "change"
                         ? "h-5 w-5 bg-[var(--signal)] ring-[3px] ring-white"
                         : s.kind === "alight"
                           ? "h-5 w-5 bg-[var(--accent)] ring-[3px] ring-white"
-                          : "mt-[3px] h-3.5 w-3.5 bg-[#06382a] ring-[3px] ring-white"
-                  }`}
-                  aria-hidden
-                />
+                          : "h-3.5 w-3.5 bg-[#06382a] ring-[3px] ring-white"
+                    }`}
+                  />
+                </span>
                 <span
-                  className={`mt-2 line-clamp-3 text-[11px] leading-tight ${
+                  className={`mt-2.5 line-clamp-3 min-h-[1.9rem] text-[11px] leading-snug ${
                     selected === i
                       ? "font-extrabold text-[var(--signal)]"
                       : isKey
@@ -1573,11 +1710,9 @@ function JourneyMap({ plan, option }: { plan: Plan; option: Option }) {
                 >
                   {s.name}
                 </span>
-                {(s.kind === "wait" || s.kind === "change" || s.kind === "alight") && (
-                  <span className="mt-1 text-[9px] font-black uppercase tracking-[0.14em] text-[var(--dim)]">
-                    {s.kind === "wait" ? "Wait" : s.kind === "change" ? "Change" : "Get down"}
-                  </span>
-                )}
+                <span className="mt-1.5 h-3 text-[9px] font-black uppercase leading-3 tracking-[0.14em] text-[var(--dim)]">
+                  {s.kind === "wait" ? "Wait" : s.kind === "change" ? "Change" : s.kind === "alight" ? "Get down" : ""}
+                </span>
               </button>
             );
           })}
@@ -1774,6 +1909,13 @@ function OptionCard({
           </div>
         ) : null}
 
+        {busLegs.length > 0 && (
+          <ServiceNotice
+            firstMin={option.serviceFirstMin}
+            lastMin={option.serviceLastMin}
+            boardLabel={firstBus?.board ? `from ${firstBus.board}` : ""}
+          />
+        )}
         {!expanded && summary && <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">{summary}</p>}
         <p className="mt-3.5 flex items-center gap-1 text-sm font-bold text-[var(--teal)]">
           {expanded ? "Hide directions" : "Step-by-step directions"}
@@ -1812,7 +1954,7 @@ function OptionCard({
             </button>
           )}
           <JourneyMap plan={plan} option={option} />
-          <ol className="relative mt-6">
+          <ol className="relative mt-2">
             <span className="absolute bottom-6 left-[21px] top-2 w-[3px] rounded-full bg-white/35" aria-hidden />
             <li className="relative flex gap-3.5 pb-6 pl-1">
               <span className="z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#06382a] ring-[3px] ring-white">
@@ -2978,8 +3120,14 @@ export function App() {
                   <p className="tnum mt-3 text-sm text-[var(--dim)]">
                     {dir.stops.length} stops
                     {dir.tripsPerDay !== null && ` · ${dir.tripsPerDay} trips a day`}
-                    {dir.first && ` · first bus ${fmtTime(dir.first)}`}
+                    {(dir.firstMin !== null || dir.first) &&
+                      ` · first bus ${dir.firstMin !== null ? fmtClockMin(dir.firstMin) : fmtTime(dir.first)}`}
                   </p>
+                  <ServiceNotice
+                    firstMin={dir.firstMin}
+                    lastMin={dir.lastMin}
+                    boardLabel={dir.stops[0] ? `from ${dir.stops[0].name}` : ""}
+                  />
 
                   <ol className="relative mt-5">
                     <span
