@@ -21,7 +21,12 @@ export interface LocalPattern {
   route: string;
   towards: string;
   tripsPerDay: number;
+  /** Earliest trip start at the pattern origin, minutes since midnight. */
   firstMin: number;
+  /** Latest trip start at the pattern origin; may exceed 1440 for
+   *  after-midnight services. Null when the pattern could not be
+   *  matched back to the feed (see gtfs-data.ts header). */
+  lastMin: number | null;
   everyMin: number | null;
   stopIdx: number[];
 }
@@ -58,7 +63,8 @@ export function localData(): LocalData {
   const byStop = new Map<number, { pattern: LocalPattern; pos: number }[]>();
   const byRoute = new Map<string, LocalPattern[]>();
   for (const line of GTFS_PATTERNS.split("\n")) {
-    const [route = "", trips = "0", first = "0", every = "", seq = ""] = line.split("\t");
+    const [route = "", trips = "0", first = "0", every = "", lastDep = "", seq = ""] =
+      line.split("\t");
     const stopIdx = parseBase36Seq(seq);
     if (!route || stopIdx.length < 2) continue;
     const last = stops[stopIdx[stopIdx.length - 1] ?? -1];
@@ -67,6 +73,7 @@ export function localData(): LocalData {
       towards: last?.name ?? "",
       tripsPerDay: Number(trips) || 0,
       firstMin: Number(first) || 0,
+      lastMin: lastDep ? Number(lastDep) : null,
       everyMin: every ? Number(every) : null,
       stopIdx,
     };
@@ -272,6 +279,9 @@ export interface LocalDirection {
   towards: string;
   tripsPerDay: number;
   first: string;
+  last: string | null;
+  firstMin: number;
+  lastMin: number | null;
   stops: { name: string; lat: number; lon: number }[];
 }
 
@@ -286,6 +296,9 @@ export function localRoute(route: string): LocalDirection[] {
       towards: p.towards,
       tripsPerDay: p.tripsPerDay,
       first: formatMin(p.firstMin),
+      last: p.lastMin !== null ? formatMin(p.lastMin) : null,
+      firstMin: p.firstMin,
+      lastMin: p.lastMin,
       stops: p.stopIdx.flatMap((idx) => {
         const s = data.stops[idx];
         return s ? [{ name: s.name, lat: s.lat, lon: s.lon }] : [];
@@ -354,4 +367,75 @@ export function localStopsNear(
     if (distM <= radiusM) out.push({ idx, distM });
   });
   return out.sort((a, b) => a.distM - b.distM);
+}
+
+/* ---------------- Service window (first / last bus) ----------------
+   Shown only near the edges of the service day ("service starts in
+   25 mins", "service ends in 40 mins", "service has ended"), never as
+   a full timetable. First/last are the pattern's origin departures
+   shifted to the boarding stop by the same distance-based pace the
+   planner uses for ride times (~15 km/h + dwell) — the feed's own
+   stop-to-stop times are inflated and would put a mid-route last bus
+   hours late. The client labels these "~" accordingly. */
+
+export interface ServiceWindow {
+  /** First bus at the boarding stop, minutes since midnight. */
+  firstMin: number;
+  /** Last bus at the boarding stop; may exceed 1440. Null if unknown. */
+  lastMin: number | null;
+}
+
+export function patternServiceWindow(pattern: LocalPattern, boardPos: number): ServiceWindow {
+  const { stops } = localData();
+  let distM = 0;
+  for (let i = 1; i <= boardPos && i < pattern.stopIdx.length; i++) {
+    const a = stops[pattern.stopIdx[i - 1] ?? -1];
+    const b = stops[pattern.stopIdx[i] ?? -1];
+    if (a && b) distM += haversineM(a.lat, a.lon, b.lat, b.lon);
+  }
+  const offsetMin = boardPos <= 0
+    ? 0
+    : Math.round((distM / 1000) * 4.0 + boardPos * 0.3);
+  return {
+    firstMin: pattern.firstMin + offsetMin,
+    lastMin: pattern.lastMin !== null ? pattern.lastMin + offsetMin : null,
+  };
+}
+
+/** Service window for a route+direction at a named boarding stop, for
+ *  legs that came from the live planner (which does not identify the
+ *  exact pattern). Picks the busiest pattern of the route that serves
+ *  the boarding stop, preferring one whose destination matches. */
+export function localServiceWindow(
+  route: string,
+  towards: string | null,
+  boardName: string | null,
+): ServiceWindow | null {
+  const data = localData();
+  const patterns = data.byRoute.get(route.trim().toUpperCase()) ?? [];
+  if (patterns.length === 0) return null;
+  const boardKey = boardName?.trim().toLowerCase() ?? null;
+  const towardsKey = towards?.trim().toLowerCase() ?? null;
+  let best: { pattern: LocalPattern; pos: number; score: number } | null = null;
+  for (const pattern of patterns) {
+    let pos = 0;
+    if (boardKey) {
+      pos = pattern.stopIdx.findIndex(
+        (idx) => data.stops[idx]?.name.toLowerCase() === boardKey,
+      );
+      // Not served, or only as the terminus where the bus ends —
+      // nobody boards there (117 towards Kushaiguda must not supply
+      // the window for boarding at Kushaiguda towards Uppal).
+      if (pos < 0 || pos >= pattern.stopIdx.length - 1) continue;
+    }
+    // Destination match breaks ties between the two busy directions
+    // through a stop, but must not let a rare variant (117 towards
+    // Uppal Depot, 3 trips, first 21:21) beat the main pattern through
+    // the same boarding stop (117 towards Uppal, 135 trips).
+    const score = pattern.tripsPerDay
+      + (towardsKey && pattern.towards.toLowerCase() === towardsKey ? 50 : 0);
+    if (!best || score > best.score) best = { pattern, pos, score };
+  }
+  if (!best) return null;
+  return patternServiceWindow(best.pattern, best.pos);
 }

@@ -12,6 +12,7 @@ A phone-first web app for Hyderabad's TGSRTC city bus network. Enter where you a
 - **Nearby** — bus stops around your current location within a 0–3 km radius, with walking distance and the routes serving each stop.
 - **Routes** — look up any route number to see every stop in each direction on a line diagram and map.
 - **Stop alerts** — start alerts for a journey (or after boarding a bus) and the app tracks your location, warns you one stop before yours, and tells you when to get down with sound, voice, and vibration. The live navigator is a compact card on a pitch-black screen to save OLED battery.
+- **Service-window heads-up** — no full timetable, just a notice near the edges of the service day when you plan a journey or view a route: "Service starts in 35 mins" before the first bus, "Service ends in 40 mins" before the last, and "Service has ended" with the resume time after it. Nothing is shown mid-day.
 - **Works through data outages** — a bundled copy of the official TGSRTC timetable answers planning, nearby stops, route lookup, and frequencies even when the live bus-data service is unreachable.
 
 Times are timetable-based, not live bus tracking. Ride times are estimates from route distance at typical city-bus speeds.

@@ -41,6 +41,8 @@ import {
   localResolve,
   localRoute,
   localSearch,
+  localServiceWindow,
+  patternServiceWindow,
   localStopCoords,
   localStopsNear,
   type LocalPattern,
@@ -324,6 +326,10 @@ interface DirectRoute {
   nextAt: string | null;
   tripsPerDay: number;
   score: number;
+  /** First/last bus at the boarding stop (minutes since midnight,
+   *  last may exceed 1440; last null when unknown). */
+  serviceFirstMin: number | null;
+  serviceLastMin: number | null;
   /** Every stop ridden through, board..alight inclusive — for the route map. */
   path: { name: string; lat: number; lon: number }[];
 }
@@ -378,12 +384,18 @@ async function verifyDirectRoute(
           let score = rideDistM + (b.d + a.d) * 2.2;
           if (from.name && boardStop.name.toLowerCase() === from.name.toLowerCase()) score -= 900;
           if (to.name && alightStop.name.toLowerCase() === to.name.toLowerCase()) score -= 900;
+          // Near-tie between the main pattern and a rare variant over
+          // the same stretch: the regular one is the real service
+          // (117 Kushaiguda->Uppal: 135-trip main pattern, not the
+          // 3-trip Uppal Depot variant whose first bus is 21:21).
+          score -= Math.min(num(dir.trips_a_day) ?? 0, 120) * 2;
           if (best && score >= best.score) continue;
           const towards = str(dir.towards);
           const entries = originDepartures.filter((e) => e.route === route);
           const entry =
             entries.find((e) => e.towards && towards && e.towards.toLowerCase() === towards.toLowerCase()) ??
             [...entries].sort((x, y) => (x.everyMin ?? 999) - (y.everyMin ?? 999))[0];
+          const window = localServiceWindow(route, towards, boardStop.name);
           best = {
             route,
             towards,
@@ -401,6 +413,8 @@ async function verifyDirectRoute(
             nextAt: entry?.first ?? null,
             tripsPerDay: num(dir.trips_a_day) ?? 0,
             score,
+            serviceFirstMin: window?.firstMin ?? null,
+            serviceLastMin: window?.lastMin ?? null,
             path: stops.slice(b.i, a.i + 1),
           };
         }
@@ -436,6 +450,11 @@ const legSchema = z.object({
   walkMin: z.number().nullable(),
   walkM: z.number().nullable(),
   walkRole: z.string().nullable(),
+  /** First/last bus at this leg's boarding stop, minutes since
+   *  midnight (last may exceed 1440). For the service-window notice
+   *  near the start/end of the service day; null when unknown. */
+  serviceFirstMin: z.number().nullable(),
+  serviceLastMin: z.number().nullable(),
   /** Stops ridden through on a bus leg (board..alight), for the route map. */
   path: z.array(z.object({ name: z.string(), lat: z.number(), lon: z.number() })),
 });
@@ -449,6 +468,8 @@ const directRouteSchema = z.object({
   nextAt: z.string().nullable(),
   stops: z.number(),
   rideMin: z.number(),
+  serviceFirstMin: z.number().nullable(),
+  serviceLastMin: z.number().nullable(),
 });
 
 const optionSchema = z.object({
@@ -460,6 +481,11 @@ const optionSchema = z.object({
   changes: z.number(),
   everyMin: z.number().nullable(),
   nextBusAt: z.string().nullable(),
+  /** Service window of the first bus leg at its boarding stop; for a
+   *  direct group, the earliest first / latest last across the group
+   *  ("flag down any of these" — service runs while any of them does). */
+  serviceFirstMin: z.number().nullable(),
+  serviceLastMin: z.number().nullable(),
   directRoutes: z.array(directRouteSchema),
   legs: z.array(legSchema),
 });
@@ -470,7 +496,8 @@ function walkLeg(role: string, m: number): Leg {
   return {
     kind: "walk", bus: null, towards: null, board: null, boardLat: null, boardLon: null,
     alight: null, alightLat: null, alightLon: null, stops: null, everyMin: null,
-    rideMin: null, alsoWorks: [], walkMin: walkMinFor(m), walkM: m, walkRole: role, path: [],
+    rideMin: null, alsoWorks: [], walkMin: walkMinFor(m), walkM: m, walkRole: role,
+    serviceFirstMin: null, serviceLastMin: null, path: [],
   };
 }
 
@@ -507,7 +534,9 @@ function directOption(group: DirectRoute[]): JourneyOption {
     alight: primary.alight, alightLat: primary.alightLat, alightLon: primary.alightLon,
     stops: primary.stops, everyMin: primary.everyMin, rideMin: primary.rideMin,
     alsoWorks: displayRoutes.slice(1).map((r) => r.route),
-    walkMin: null, walkM: null, walkRole: null, path: primary.path,
+    walkMin: null, walkM: null, walkRole: null,
+    serviceFirstMin: primary.serviceFirstMin, serviceLastMin: primary.serviceLastMin,
+    path: primary.path,
   });
   if (primary.walkToM > 350) {
     legs.push(walkLeg("egress", primary.walkToM));
@@ -523,6 +552,16 @@ function directOption(group: DirectRoute[]): JourneyOption {
     changes: 0,
     everyMin: combinedEvery ?? primary.everyMin,
     nextBusAt: nextTimes[0] ?? null,
+    serviceFirstMin: usable.reduce<number | null>(
+      (acc, r) => (r.serviceFirstMin !== null && (acc === null || r.serviceFirstMin < acc)
+        ? r.serviceFirstMin : acc),
+      null,
+    ),
+    serviceLastMin: usable.reduce<number | null>(
+      (acc, r) => (r.serviceLastMin !== null && (acc === null || r.serviceLastMin > acc)
+        ? r.serviceLastMin : acc),
+      null,
+    ),
     directRoutes: displayRoutes.slice(0, 6).map((r) => ({
       route: r.route, towards: r.towards, everyMin: r.everyMin,
       nextAt:
@@ -530,6 +569,7 @@ function directOption(group: DirectRoute[]): JourneyOption {
           ? r.nextAt
           : null,
       stops: r.stops, rideMin: r.rideMin,
+      serviceFirstMin: r.serviceFirstMin, serviceLastMin: r.serviceLastMin,
     })),
     legs,
   };
@@ -695,6 +735,10 @@ function localDirectRoutes(from: ResolvedPlace, to: ResolvedPlace): DirectRoute[
       nextAt: null,
       tripsPerDay: pattern.tripsPerDay,
       score: ride.score,
+      ...(() => {
+        const w = patternServiceWindow(pattern, ride.boardPos);
+        return { serviceFirstMin: w.firstMin, serviceLastMin: w.lastMin };
+      })(),
       path: patternPath(pattern, ride.boardPos, ride.alightPos),
     });
   }
@@ -722,6 +766,10 @@ function busLegFromRide(ride: PatternRide): Leg {
     walkMin: null,
     walkM: null,
     walkRole: null,
+    ...(() => {
+      const w = patternServiceWindow(ride.pattern, ride.boardPos);
+      return { serviceFirstMin: w.firstMin, serviceLastMin: w.lastMin };
+    })(),
     path: patternPath(ride.pattern, ride.boardPos, ride.alightPos),
   };
 }
@@ -853,6 +901,10 @@ function localTransferOptions(
             changes: 1,
             everyMin: pattern.everyMin,
             nextBusAt: null,
+            ...(() => {
+              const w = patternServiceWindow(pattern, board.pos);
+              return { serviceFirstMin: w.firstMin, serviceLastMin: w.lastMin };
+            })(),
             directRoutes: [],
             legs,
           },
@@ -900,6 +952,8 @@ function localPlan(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
       changes: 0,
       everyMin: null,
       nextBusAt: null,
+      serviceFirstMin: null,
+      serviceLastMin: null,
       directRoutes: [],
       legs: [walkLeg("egress", walkM)],
     });
@@ -1280,7 +1334,8 @@ export const Actions = {
                 kind: "walk", bus: null, towards: null, board: null, boardLat: null, boardLon: null,
                 alight: null, alightLat: null, alightLon: null, stops: null, everyMin: null,
                 rideMin: null, alsoWorks: [], walkMin: wm, walkM: num(leg.walk_m),
-                walkRole: str(leg.role), path: [],
+                walkRole: str(leg.role),
+                serviceFirstMin: null, serviceLastMin: null, path: [],
               });
             }
             continue;
@@ -1304,6 +1359,13 @@ export const Actions = {
             stops, everyMin, rideMin,
             alsoWorks: strArr(leg.other_routes_same_stretch).slice(0, 3),
             walkMin: null, walkM: null, walkRole: null,
+            ...(() => {
+              const w = localServiceWindow(bus, str(leg.towards), board);
+              return {
+                serviceFirstMin: w?.firstMin ?? null,
+                serviceLastMin: w?.lastMin ?? null,
+              };
+            })(),
             path: (() => {
               const p = pathByLeg.get(`${bus}|${board ?? ""}|${alight ?? ""}`) ?? [];
               if (p.length >= 2) return p;
@@ -1337,6 +1399,8 @@ export const Actions = {
             changes,
             everyMin: firstEvery,
             nextBusAt: null,
+            serviceFirstMin: legs.find((l) => l.kind === "bus")?.serviceFirstMin ?? null,
+            serviceLastMin: legs.find((l) => l.kind === "bus")?.serviceLastMin ?? null,
             directRoutes: [],
             legs,
           },
@@ -1368,6 +1432,8 @@ export const Actions = {
           changes: 0,
           everyMin: null,
           nextBusAt: null,
+          serviceFirstMin: null,
+          serviceLastMin: null,
           directRoutes: [],
           legs: [walkLeg("egress", walkM)],
         });
@@ -1629,7 +1695,7 @@ export const Actions = {
   }),
 
   routeStops: defineAction({
-    description: "Shows every stop on a Hyderabad bus route number, per direction, with first bus and trips per day.",
+    description: "Shows every stop on a Hyderabad bus route number, per direction, with first/last bus and trips per day.",
     request: z.object({ route: z.string().trim().min(1).max(20) }),
     response: z.object({
       error: z.string().nullable(),
@@ -1638,6 +1704,13 @@ export const Actions = {
         towards: z.string().nullable(),
         tripsPerDay: z.number().nullable(),
         first: z.string().nullable(),
+        /** Last bus from the origin stop, and first/last as minutes
+         *  since midnight (last may exceed 1440) for the service-window
+         *  notice. From the bundled timetable — the live feed's own
+         *  "last" is unreliable (16AK towards Secunderabad: 05:30). */
+        last: z.string().nullable(),
+        firstMin: z.number().nullable(),
+        lastMin: z.number().nullable(),
         stops: z.array(z.object({
           name: z.string(),
           lat: z.number().nullable(),
@@ -1662,17 +1735,48 @@ export const Actions = {
       }
       // Busiest direction first: the feed lists rare variants (1 trip/day)
       // ahead of the main pattern, which reads as the wrong route.
+      const localDirs = localRoute(routeName);
       const directions = arr(data.directions)
-        .map((d) => ({
-          towards: str(d.towards),
-          tripsPerDay: num(d.trips_a_day),
-          first: str(d.first),
-          stops: arr(d.stops).flatMap((s) => {
+        .map((d) => {
+          const towards = str(d.towards);
+          const stops = arr(d.stops).flatMap((s) => {
             const name = str(s.name);
             if (!name) return [];
             return [{ name, lat: num(s.lat), lon: num(s.lon) }];
-          }),
-        }))
+          });
+          // Match the live direction to its bundled pattern by
+          // destination, then closest trips/stops/first-bus. Origin
+          // name alone misleads: live 117 towards Uppal starts at
+          // Ecil X Road in the feed but is the 135-trip Kushaiguda
+          // pattern (first 06:05, last 20:18), not the small Ecil
+          // variant that ends at 16:50.
+          const origin = stops[0]?.name.toLowerCase();
+          const liveFirst = str(d.first);
+          const liveFirstMin = liveFirst
+            ? Number(liveFirst.split(":")[0]) * 60 + Number(liveFirst.split(":")[1])
+            : null;
+          const local = localDirs
+            .filter((l) => l.towards.toLowerCase() === (towards ?? "").toLowerCase())
+            .sort((a, b) => {
+              const score = (l: (typeof localDirs)[number]) =>
+                Math.abs(l.tripsPerDay - (num(d.trips_a_day) ?? 0)) +
+                Math.abs(l.stops.length - stops.length) * 5 +
+                (liveFirstMin !== null && Number.isFinite(liveFirstMin)
+                  ? Math.abs(l.firstMin - liveFirstMin) / 10
+                  : 0) +
+                (l.stops[0]?.name.toLowerCase() === origin ? 0 : 20);
+              return score(a) - score(b);
+            })[0] ?? null;
+          return {
+            towards,
+            tripsPerDay: num(d.trips_a_day),
+            first: str(d.first),
+            last: local?.last ?? null,
+            firstMin: local?.firstMin ?? null,
+            lastMin: local?.lastMin ?? null,
+            stops,
+          };
+        })
         .sort((a, b) => (b.tripsPerDay ?? 0) - (a.tripsPerDay ?? 0));
       if (directions.length === 0) {
         const local = offline();
