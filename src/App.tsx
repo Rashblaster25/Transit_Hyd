@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import type { ActionMap as Actions } from "./standalone/actions";
 import { api, type ApiResponse } from "./api";
+import { shortStopName, shortStopNames, stopDisplayNames } from "./stop-names";
 import logoUrl from "./assets/logo.png";
 
 const FIELDS = {
@@ -465,12 +466,17 @@ function RideAlertsPanel({
   }
 
   function fireAlert(level: AlertLevel, forLeg: RideLeg, nextStopIsYours: boolean) {
+    // Banner/notification show the short display name; the spoken
+    // announcement below keeps the full timetable name.
     const changeText = forLeg.nextBus
+      ? ` Then wait for the ${forLeg.nextBus}${forLeg.nextTowards ? ` towards ${shortStopName(forLeg.nextTowards)}` : ""}.`
+      : "";
+    const changeVoice = forLeg.nextBus
       ? ` Then wait for the ${forLeg.nextBus}${forLeg.nextTowards ? ` towards ${forLeg.nextTowards}` : ""}.`
       : "";
     const title =
-      level === "getdown" ? `Get down now — ${forLeg.alight}`
-      : level === "passed" ? `You may have passed ${forLeg.alight}`
+      level === "getdown" ? `Get down now — ${shortStopName(forLeg.alight)}`
+      : level === "passed" ? `You may have passed ${shortStopName(forLeg.alight)}`
       : nextStopIsYours ? "Next stop is yours"
       : "Your stop is coming up";
     const body =
@@ -478,15 +484,15 @@ function RideAlertsPanel({
         ? `This is your stop on the ${forLeg.bus}.${changeText}`
         : level === "passed"
           ? "Get down at the next stop and walk back, or replan from there."
-          : `Get ready to get down at ${forLeg.alight} on the ${forLeg.bus}.${changeText}`;
+          : `Get ready to get down at ${shortStopName(forLeg.alight)} on the ${forLeg.bus}.${changeText}`;
     const voice =
       level === "getdown"
-        ? `Get down now at ${forLeg.alight}.${changeText}`
+        ? `Get down now at ${forLeg.alight}.${changeVoice}`
         : level === "passed"
           ? `You may have passed ${forLeg.alight}. Get down at the next stop.`
           : nextStopIsYours
-            ? `Get ready. The next stop, ${forLeg.alight}, is yours.${changeText}`
-            : `Get ready. Your stop, ${forLeg.alight}, is coming up.${changeText}`;
+            ? `Get ready. The next stop, ${forLeg.alight}, is yours.${changeVoice}`
+            : `Get ready. Your stop, ${forLeg.alight}, is coming up.${changeVoice}`;
     setBanner({ level, title, body });
     if (prefsRef.current.ring) {
       playAlertChime(level);
@@ -772,7 +778,7 @@ function RideAlertsPanel({
         ...s, phase: "waiting", distAlight: null, routeDistAlight: null,
         speed: null, stopsRemaining: null,
         nextStop: null, passedIndex: 0,
-        note: nextLeg ? `Now wait for the ${nextLeg.bus} at ${nextLeg.board ?? "the change stop"}.` : null,
+        note: nextLeg ? `Now wait for the ${nextLeg.bus} at ${nextLeg.board ? shortStopName(nextLeg.board) : "the change stop"}.` : null,
       }));
       if (prefs.ring && nextLeg) {
         speakAlert(`Now wait for the ${nextLeg.bus}${nextLeg.towards ? ` towards ${nextLeg.towards}` : ""}. I'll alert you before ${nextLeg.alight}.`);
@@ -797,11 +803,11 @@ function RideAlertsPanel({
         aria-label="Stop alerts"
         className="rise-in rounded-[16px] bg-black p-3.5 ring-1 ring-white/30"
       >
-        <p className="font-display flex items-center gap-2 text-base font-extrabold tracking-tight text-white">
-          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-white">
+        <p className="font-display flex items-center gap-2 text-base font-extrabold tracking-tight text-white" title={leg.alight}>
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white">
             <Check size={15} strokeWidth={3} aria-hidden />
           </span>
-          You're off at {leg.alight}
+          <span className="truncate">You're off at {shortStopName(leg.alight)}</span>
         </p>
         <p className="mt-1.5 text-[13px] text-white/60">Stop alerts are off. Have a good one.</p>
         <button
@@ -927,8 +933,8 @@ function RideAlertsPanel({
         <div className="flex items-center gap-2.5">
           <RouteBadge route={leg.bus} />
           <div className="min-w-0">
-            <p className="font-display truncate text-[15px] font-bold tracking-tight text-white">
-              Towards {leg.towards ?? leg.alight}
+            <p className="font-display truncate text-[15px] font-bold tracking-tight text-white" title={leg.towards ?? leg.alight}>
+              Towards {shortStopName(leg.towards ?? leg.alight)}
             </p>
             {leg.alsoRoutes.length > 1 && (
               <p className="truncate text-xs text-white/55">
@@ -940,7 +946,7 @@ function RideAlertsPanel({
 
         <div aria-live="polite">
           <div className="mt-3 flex items-end justify-between gap-2">
-            <p className="font-display text-[1.15rem] font-extrabold leading-snug tracking-tight text-white">
+            <p className="font-display min-w-0 truncate text-[1.15rem] font-extrabold leading-snug tracking-tight text-white" title={leg.board ?? undefined}>
               {status.phase === "error" ? (
                 <>Alerts can't <span className="text-[var(--signal)]">track you</span></>
               ) : status.phase === "locating" ? (
@@ -952,9 +958,9 @@ function RideAlertsPanel({
               ) : fired.ready ? (
                 <><span className="text-[var(--signal)]">Get ready</span> — your stop is next</>
               ) : status.phase === "toBoard" ? (
-                <><span className="text-[var(--signal)]">Head to</span> {leg.board ?? "your stop"}</>
+                <><span className="text-[var(--signal)]">Head to</span> {leg.board ? shortStopName(leg.board) : "your stop"}</>
               ) : status.phase === "waiting" ? (
-                <><span className="text-[var(--signal)]">Waiting</span> at {leg.board ?? "your stop"}</>
+                <><span className="text-[var(--signal)]">Waiting</span> at {leg.board ? shortStopName(leg.board) : "your stop"}</>
               ) : (
                 <>
                   <span className="tnum text-[var(--signal)]">
@@ -1007,16 +1013,16 @@ function RideAlertsPanel({
                 Flag down {leg.alsoRoutes.length > 1
                   ? <>any of <strong className="text-white">{leg.alsoRoutes.join(", ")}</strong></>
                   : <>the <strong className="text-white">{leg.bus}</strong></>}
-                {leg.towards ? <> towards {leg.towards}</> : null} — I'll alert you
-                before <strong className="text-white">{leg.alight}</strong>
+                {leg.towards ? <> towards {shortStopName(leg.towards)}</> : null} — I'll alert you
+                before <strong className="text-white" title={leg.alight}>{shortStopName(leg.alight)}</strong>
                 {isChange ? ", where you change" : ""}.
               </p>
             ) : (
               <p className="text-white/65">
-                Get down at <strong className="text-white">{leg.alight}</strong>
-                {status.nextStop && !fired.getdown && <> · next stop {status.nextStop}</>}
+                Get down at <strong className="text-white" title={leg.alight}>{shortStopName(leg.alight)}</strong>
+                {status.nextStop && !fired.getdown && <> · next stop <span title={status.nextStop}>{shortStopName(status.nextStop)}</span></>}
                 {isChange && <> · then the {leg.nextBus}
-                  {leg.nextTowards ? ` towards ${leg.nextTowards}` : ""}</>}
+                  {leg.nextTowards ? ` towards ${shortStopName(leg.nextTowards)}` : ""}</>}
               </p>
             )}
           </div>
@@ -1052,7 +1058,7 @@ function RideAlertsPanel({
                 <span className="tnum">
                   {etaLabel
                     ? `${etaLabel} ride · ${stopsToGo} ${stopsToGo === 1 ? "stop" : "stops"}`
-                    : `${stopsToGo} ${stopsToGo === 1 ? "stop" : "stops"} to ${leg.alight}`}
+                    : `${stopsToGo} ${stopsToGo === 1 ? "stop" : "stops"} to ${shortStopName(leg.alight)}`}
                 </span>
               )}
             </p>
@@ -1156,6 +1162,7 @@ function PlaceField({
   });
 
   const places: Place[] = results.data?.places ?? [];
+  const placeDisplay = shortStopNames(places.map((place) => place.name));
 
   return (
     <div className="relative">
@@ -1209,7 +1216,7 @@ function PlaceField({
                 <MapPin size={15} />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate font-semibold text-white">{p.name}</span>
+                <span className="block truncate font-semibold text-white" title={p.name}>{placeDisplay[i]}</span>
                 <span className="block text-xs text-[var(--dim)]">
                   {p.kind === "landmark" ? "Landmark" : "Bus stop"}
                   {p.tripsPerDay ? ` · ${p.tripsPerDay.toLocaleString("en-IN")} buses a day` : ""}
@@ -1225,7 +1232,14 @@ function PlaceField({
 
 /* ---------------- Journey result ---------------- */
 
-function LegRow({ leg, isFirstBus, alsoRoutes }: { leg: Leg; isFirstBus: boolean; alsoRoutes?: string[] }) {
+function LegRow({ leg, isFirstBus, alsoRoutes, display }: {
+  leg: Leg;
+  isFirstBus: boolean;
+  alsoRoutes?: string[];
+  display?: Map<string, string>;
+}) {
+  const dn = (name: string | null | undefined) =>
+    name ? (display?.get(name) ?? shortStopName(name)) : name;
   if (leg.kind === "walk") {
     const roleText =
       leg.walkRole === "access" ? "Walk to your stop"
@@ -1256,8 +1270,8 @@ function LegRow({ leg, isFirstBus, alsoRoutes }: { leg: Leg; isFirstBus: boolean
         <div className="flex flex-wrap items-center gap-3">
           <RouteBadge route={leg.bus ?? "?"} big={isFirstBus} />
           <div className="min-w-0">
-            <p className="font-display text-base font-extrabold leading-tight tracking-tight text-[var(--text)]">
-              towards {leg.towards ?? "—"}
+            <p className="font-display truncate text-base font-extrabold leading-tight tracking-tight text-[var(--text)]" title={leg.towards ?? undefined}>
+              towards {dn(leg.towards) ?? "—"}
             </p>
             <p className="tnum mt-0.5 text-sm text-[var(--dim)]">
               {leg.rideMin !== null && `~${leg.rideMin} min ride`}
@@ -1274,14 +1288,14 @@ function LegRow({ leg, isFirstBus, alsoRoutes }: { leg: Leg; isFirstBus: boolean
             <span className="h-1.5 w-1.5 rounded-full bg-[var(--signal)]" aria-hidden />
             {isFirstBus ? "Wait at this stop" : "Change here — wait at"}
           </p>
-          <p className="font-display mt-1.5 text-[1.35rem] font-extrabold leading-tight tracking-tight">{leg.board}</p>
+          <p className="font-display mt-1.5 truncate text-[1.35rem] font-extrabold leading-tight tracking-tight" title={leg.board ?? undefined}>{dn(leg.board)}</p>
           <p className="mt-1 text-sm leading-relaxed text-white/70">
             {alsoRoutes && alsoRoutes.length > 1 ? (
               <>Flag down <strong className="text-white">any of these</strong>:{" "}
               <strong className="text-white">{alsoRoutes.join(", ")}</strong>. They all stop at{" "}
-              {leg.alight} — their boards show different final destinations, and that's fine.</>
+              <span title={leg.alight ?? undefined}>{dn(leg.alight)}</span> — their boards show different final destinations, and that's fine.</>
             ) : (
-              <>Flag down the <strong className="text-white">{leg.bus}</strong> heading towards {leg.towards}.
+              <>Flag down the <strong className="text-white">{leg.bus}</strong> heading towards <span title={leg.towards ?? undefined}>{dn(leg.towards)}</span>.
               {leg.alsoWorks.length > 0 && (
                 <> Also works on this stretch: <strong className="text-white">{leg.alsoWorks.join(", ")}</strong>.</>
               )}</>
@@ -1301,7 +1315,7 @@ function LegRow({ leg, isFirstBus, alsoRoutes }: { leg: Leg; isFirstBus: boolean
         </div>
 
         <p className="mt-3 text-[var(--text)]">
-          Get down at <strong className="font-display font-extrabold tracking-tight">{leg.alight}</strong>
+          Get down at <strong className="font-display font-extrabold tracking-tight" title={leg.alight ?? undefined}>{dn(leg.alight)}</strong>
           {leg.stops !== null && <span className="text-[var(--dim)]"> — count {leg.stops} {leg.stops === 1 ? "stop" : "stops"} from where you board</span>}
         </p>
       </div>
@@ -1319,6 +1333,7 @@ type StationKind = "start" | "wait" | "change" | "alight" | "dest" | "stop" | "y
 
 interface MapStation {
   name: string;
+  fullName?: string;
   lat: number;
   lng: number;
   kind: StationKind;
@@ -1477,7 +1492,7 @@ function RouteMap({
         <p className="text-sm font-semibold text-[var(--text)]">Stations on this route</p>
         <ol className="mt-1.5 space-y-1 text-sm text-[var(--dim)]">
           {stations.map((s, i) => (
-            <li key={i}>{i + 1}. {s.name}{s.detail ? ` — ${s.detail}` : ""}</li>
+            <li key={i} title={s.fullName ?? s.name}>{i + 1}. {s.name}{s.detail ? ` — ${s.detail}` : ""}</li>
           ))}
         </ol>
       </div>
@@ -1508,7 +1523,7 @@ function RouteMap({
         <MapPin size={16} className="shrink-0 text-[var(--signal)]" />
         {chosen ? (
           <p className="min-w-0 text-sm">
-            <strong className="font-display font-extrabold tracking-tight">{chosen.name}</strong>
+            <strong className="font-display font-extrabold tracking-tight" title={chosen.fullName ?? chosen.name}>{chosen.name}</strong>
             {chosen.detail && <span className="text-white/65"> · {chosen.detail}</span>}
           </p>
         ) : (
@@ -1525,8 +1540,14 @@ function RouteMap({
   );
 }
 
-function JourneyMap({ plan, option }: { plan: Plan; option: Option }) {
+function JourneyMap({ plan, option, display }: {
+  plan: Plan;
+  option: Option;
+  display?: Map<string, string>;
+}) {
   const { stations, segments } = useMemo(() => {
+    const dn = (name: string | null | undefined) =>
+      name ? (display?.get(name) ?? shortStopName(name)) : name;
     const sts: MapStation[] = [];
     const segs: MapSegment[] = [];
     const busLegs = option.legs.filter((l) => l.kind === "bus");
@@ -1536,7 +1557,8 @@ function JourneyMap({ plan, option }: { plan: Plan; option: Option }) {
     if (plan.fromLat !== null && plan.fromLon !== null &&
         (plan.fromName ?? "").toLowerCase() !== firstBoard) {
       sts.push({
-        name: plan.fromName ?? "Start", lat: plan.fromLat, lng: plan.fromLon,
+        name: dn(plan.fromName) ?? "Start", fullName: plan.fromName ?? undefined,
+        lat: plan.fromLat, lng: plan.fromLon,
         kind: "start", badge: "START", detail: "You start here",
       });
     }
@@ -1569,14 +1591,14 @@ function JourneyMap({ plan, option }: { plan: Plan; option: Option }) {
         const isBoard = i === 0;
         const isAlight = i === path.length - 1;
         sts.push({
-          name: p.name, lat: p.lat, lng: p.lon,
+          name: dn(p.name) ?? p.name, fullName: p.name, lat: p.lat, lng: p.lon,
           kind: isBoard ? (legIdx === 0 ? "wait" : "change") : isAlight ? "alight" : "stop",
           badge: isBoard ? (legIdx === 0 ? "WAIT HERE" : "CHANGE") : isAlight ? "GET DOWN" : undefined,
           detail: isBoard
-            ? `${legIdx === 0 ? "Wait here" : "Change here"} for the ${leg.bus} towards ${leg.towards ?? "—"}`
+            ? `${legIdx === 0 ? "Wait here" : "Change here"} for the ${leg.bus} towards ${dn(leg.towards) ?? "—"}`
             : isAlight
               ? `Get down here${legIdx < busLegs.length - 1 ? `, then change for the ${busLegs[legIdx + 1]?.bus}` : ""}`
-              : `On the ${leg.bus} · ${path.length - 1 - i} ${path.length - 1 - i === 1 ? "stop" : "stops"} before ${leg.alight}`,
+              : `On the ${leg.bus} · ${path.length - 1 - i} ${path.length - 1 - i === 1 ? "stop" : "stops"} before ${dn(leg.alight)}`,
         });
       });
       const last = path[path.length - 1]!;
@@ -1603,12 +1625,13 @@ function JourneyMap({ plan, option }: { plan: Plan; option: Option }) {
         segs.push({ kind: "walk", points: [prevPoint, { lat: plan.toLat, lng: plan.toLon }] });
       }
       sts.push({
-        name: plan.toName ?? "Destination", lat: plan.toLat, lng: plan.toLon,
+        name: dn(plan.toName) ?? "Destination", fullName: plan.toName ?? undefined,
+        lat: plan.toLat, lng: plan.toLon,
         kind: "dest", badge: "END", detail: "Your destination",
       });
     }
     return { stations: sts, segments: segs };
-  }, [plan, option]);
+  }, [plan, option, display]);
 
   const waitIndex = stations.findIndex((s) => s.kind === "wait");
   const [selected, setSelected] = useState<number | null>(waitIndex >= 0 ? waitIndex : null);
@@ -1684,7 +1707,8 @@ function JourneyMap({ plan, option }: { plan: Plan; option: Option }) {
                 key={`${s.name}-${i}`}
                 type="button"
                 aria-pressed={selected === i}
-                aria-label={`Spot ${s.name} on the map`}
+                aria-label={`Spot ${s.fullName ?? s.name} on the map`}
+                title={s.fullName ?? s.name}
                 onClick={() => setSelected(i)}
                 className="group relative flex flex-[1_0_5.75rem] flex-col items-center px-1.5 text-center"
               >
@@ -1732,16 +1756,19 @@ function RouteStopsMap({
   onSelect: (index: number | null) => void;
 }) {
   const { stations, segments, indexMap } = useMemo(() => {
+    const display = stopDisplayNames([...stops.map((s) => s.name), towards]);
+    const dn = (name: string | null | undefined) =>
+      name ? (display.get(name) ?? shortStopName(name)) : name;
     const sts: MapStation[] = [];
     const idx: number[] = [];
     stops.forEach((s, i) => {
       if (s.lat === null || s.lon === null) return;
       idx.push(i);
       sts.push({
-        name: s.name, lat: s.lat, lng: s.lon,
+        name: dn(s.name) ?? s.name, fullName: s.name, lat: s.lat, lng: s.lon,
         kind: i === 0 ? "start" : i === stops.length - 1 ? "dest" : "stop",
         badge: i === 0 ? "START" : i === stops.length - 1 ? "END" : undefined,
-        detail: `Stop ${i + 1} of ${stops.length} on the ${route}${towards ? ` towards ${towards}` : ""}`,
+        detail: `Stop ${i + 1} of ${stops.length} on the ${route}${towards ? ` towards ${dn(towards)}` : ""}`,
       });
     });
     return {
@@ -1788,11 +1815,13 @@ function NearbyMap({
     }];
     const idx: number[] = [];
     const segs: MapSegment[] = [];
+    const display = stopDisplayNames(stops.map((s) => s.name));
     stops.forEach((s, i) => {
       if (s.lat === null || s.lon === null) return;
       idx.push(i);
       sts.push({
-        name: s.name, lat: s.lat, lng: s.lon, kind: "nearby", badge: String(i + 1),
+        name: display.get(s.name) ?? shortStopName(s.name), fullName: s.name,
+        lat: s.lat, lng: s.lon, kind: "nearby", badge: String(i + 1),
         detail: [
           s.walkM !== null ? `${s.walkM >= 1000 ? `${(s.walkM / 1000).toFixed(1)} km` : `${s.walkM} m`} away` : null,
           s.walkMin !== null ? `${s.walkMin} min walk` : null,
@@ -1845,20 +1874,37 @@ function OptionCard({
   const isWalk = busLegs.length === 0;
   let busSeen = 0;
 
+  const display = stopDisplayNames([
+    plan.fromName, plan.toName,
+    ...busLegs.flatMap((leg) => [
+      leg.board, leg.alight, leg.towards,
+      ...leg.path.map((stop) => stop.name),
+    ]),
+    ...option.directRoutes.map((r) => r.towards),
+  ]);
+  const dn = (name: string | null | undefined) =>
+    name ? (display.get(name) ?? shortStopName(name)) : name;
+
   const summary = isWalk
     ? `It's a short hop — about ${fmtDuration(option.totalMin)} on foot.`
     : firstBus
       ? isDirect && option.directRoutes.length > 1
-        ? `Wait at ${firstBus.board} and flag down any of ${option.directRoutes.map((r) => r.route).join(", ")} — they all stop at ${firstBus.alight}, even though their boards show different final destinations.`
-        : `Wait at ${firstBus.board} for the ${firstBus.bus} towards ${firstBus.towards}. Get down at ${firstBus.alight}.`
+        ? `Wait at ${dn(firstBus.board)} and flag down any of ${option.directRoutes.map((r) => r.route).join(", ")} — they all stop at ${dn(firstBus.alight)}, even though their boards show different final destinations.`
+        : `Wait at ${dn(firstBus.board)} for the ${firstBus.bus} towards ${dn(firstBus.towards)}. Get down at ${dn(firstBus.alight)}.`
       : "";
+  // The aria-label keeps the full timetable names.
+  const summaryFull = isWalk || !firstBus
+    ? summary
+    : isDirect && option.directRoutes.length > 1
+      ? `Wait at ${firstBus.board} and flag down any of ${option.directRoutes.map((r) => r.route).join(", ")} — they all stop at ${firstBus.alight}, even though their boards show different final destinations.`
+      : `Wait at ${firstBus.board} for the ${firstBus.bus} towards ${firstBus.towards}. Get down at ${firstBus.alight}.`;
 
   return (
     <section className={`rise-in overflow-hidden rounded-[22px] bg-[var(--surface)] ring-1 ${isDirect ? "ring-2 ring-[var(--accent)]" : "ring-[var(--border)]"}`}>
       <button
         type="button"
         aria-expanded={expanded}
-        aria-label={`${option.label}: about ${fmtDuration(option.totalMin)}. ${summary} ${expanded ? "Hide" : "Show"} directions`}
+        aria-label={`${option.label}: about ${fmtDuration(option.totalMin)}. ${summaryFull} ${expanded ? "Hide" : "Show"} directions`}
         onClick={() => setExpanded((v) => !v)}
         className="block w-full p-4 text-left sm:p-5"
       >
@@ -1913,7 +1959,7 @@ function OptionCard({
           <ServiceNotice
             firstMin={option.serviceFirstMin}
             lastMin={option.serviceLastMin}
-            boardLabel={firstBus?.board ? `from ${firstBus.board}` : ""}
+            boardLabel={firstBus?.board ? `from ${dn(firstBus.board)}` : ""}
           />
         )}
         {!expanded && summary && <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">{summary}</p>}
@@ -1946,14 +1992,14 @@ function OptionCard({
                 </span>
                 <span className="mt-0.5 block text-sm leading-snug text-white/85">
                   Live location alerts one stop before{" "}
-                  {busLegs[busLegs.length - 1]?.alight}
+                  {dn(busLegs[busLegs.length - 1]?.alight)}
                   {busLegs.length > 1 ? " and at your change" : ""} — sound, voice
                   and vibration, so you can pocket the phone.
                 </span>
               </span>
             </button>
           )}
-          <JourneyMap plan={plan} option={option} />
+          <JourneyMap plan={plan} option={option} display={display} />
           <ol className="relative mt-2">
             <span className="absolute bottom-6 left-[21px] top-2 w-[3px] rounded-full bg-white/35" aria-hidden />
             <li className="relative flex gap-3.5 pb-6 pl-1">
@@ -1961,7 +2007,7 @@ function OptionCard({
                 <span className="h-2.5 w-2.5 rounded-full bg-white" />
               </span>
               <p className="pt-1.5 font-medium text-[var(--text)]">
-                Start at <strong className="font-display font-extrabold tracking-tight">{plan.fromName ?? "your start"}</strong>
+                Start at <strong className="font-display font-extrabold tracking-tight" title={plan.fromName ?? undefined}>{dn(plan.fromName) ?? "your start"}</strong>
               </p>
             </li>
             {option.legs.map((leg, i) => {
@@ -1972,6 +2018,7 @@ function OptionCard({
                   leg={leg}
                   isFirstBus={isFirstBus}
                   alsoRoutes={isFirstBus && isDirect ? option.directRoutes.map((r) => r.route) : undefined}
+                  display={display}
                 />
               );
             })}
@@ -1980,7 +2027,7 @@ function OptionCard({
                 <MapPin size={17} />
               </span>
               <p className="pt-1.5 font-medium text-[var(--text)]">
-                Arrive <strong className="font-display font-extrabold tracking-tight">{plan.toName ?? "at your destination"}</strong>
+                Arrive <strong className="font-display font-extrabold tracking-tight" title={plan.toName ?? undefined}>{dn(plan.toName) ?? "at your destination"}</strong>
                 <span className="tnum text-[var(--dim)]"> · about {fmtDuration(option.totalMin)} in all</span>
               </p>
             </li>
@@ -1991,7 +2038,7 @@ function OptionCard({
                 <li key={r.route} className="tnum flex flex-wrap items-baseline gap-x-2 py-2">
                   <strong className="font-display font-extrabold">{r.route}</strong>
                   <span className="text-[var(--dim)]">
-                    towards {r.towards ?? "—"} · {r.stops} stops · ~{r.rideMin} min ride
+                    towards {dn(r.towards) ?? "—"} · {r.stops} stops · ~{r.rideMin} min ride
                     {r.everyMin ? ` · ${fmtEvery(r.everyMin)}` : ""}
                     {r.nextAt ? ` · next around ${fmtTime(r.nextAt)}` : ""}
                   </span>
@@ -2030,7 +2077,7 @@ function DeparturesBoard({ stop, onRoute }: { stop: string; onRoute: (route: str
     queryFn: () => api.stopDepartures({ stop, windowMin: 90 }),
     staleTime: 30_000,
   });
-  if (query.isPending) return <p className="py-4 text-sm text-[var(--dim)]">Loading buses from {stop}…</p>;
+  if (query.isPending) return <p className="py-4 text-sm text-[var(--dim)]">Loading buses from {shortStopName(stop)}…</p>;
   if (query.isError) return (
     <p className="py-4 text-sm text-[var(--dim)]">
       Couldn't load departures.{" "}
@@ -2046,6 +2093,7 @@ function DeparturesBoard({ stop, onRoute }: { stop: string; onRoute: (route: str
   );
   const data = query.data;
   if (data.error) return <p className="py-4 text-sm text-[var(--dim)]">{data.error}</p>;
+  const towardsDisplay = shortStopNames(data.routes.map((route) => route.towards));
   return (
     <div>
       <p className="tnum text-sm text-[var(--dim)]">
@@ -2067,7 +2115,7 @@ function DeparturesBoard({ stop, onRoute }: { stop: string; onRoute: (route: str
             >
               <RouteBadge route={r.route} />
               <span className="min-w-0 flex-1">
-                <span className="block truncate font-semibold text-[var(--text)]">towards {r.towards ?? "—"}</span>
+                <span className="block truncate font-semibold text-[var(--text)]" title={r.towards ?? undefined}>towards {towardsDisplay[i] || "—"}</span>
                 <span className="tnum block text-xs text-[var(--dim)]">
                   {r.first
                     ? `next ${fmtTime(r.first)}${r.everyMin ? ` · every ~${r.everyMin} min` : ""}`
@@ -2447,6 +2495,7 @@ export function App() {
 
   const nearbyAll = nearbyQuery.data?.stops ?? [];
   const nearbyShown = nearbyAll.slice(0, 10);
+  const nearbyDisplay = shortStopNames(nearbyShown.map((stop) => stop.name));
 
   /* While stop alerts run, the whole screen goes pitch black — the
      navigator card is the only lit thing, so an OLED phone sips
@@ -2553,10 +2602,10 @@ export function App() {
                         }}
                         className="flex w-full items-center justify-between gap-3 py-3 text-left font-semibold transition-opacity active:opacity-60"
                       >
-                        <span className="min-w-0 truncate">
-                          {r.fromLabel}
+                        <span className="min-w-0 truncate" title={`${r.fromLabel} to ${r.toLabel}`}>
+                          {shortStopName(r.fromLabel)}
                           <ArrowRight size={14} className="mx-1.5 inline align-[-2px] text-[var(--teal)]" aria-hidden />
-                          {r.toLabel}
+                          {shortStopName(r.toLabel)}
                         </span>
                         <ArrowRight size={16} className="shrink-0 text-white/40" aria-hidden />
                       </button>
@@ -2677,10 +2726,11 @@ export function App() {
                         type="button"
                         aria-label={`Set destination to saved place ${s.label}`}
                         onClick={() => { setTo({ label: s.label, query: s.query, lat: s.lat, lon: s.lon }); setToText(s.label); }}
-                        className="flex items-center gap-1.5 py-2 pl-4 pr-1 font-semibold"
+                        title={s.label}
+                        className="flex max-w-[70vw] items-center gap-1.5 py-2 pl-4 pr-1 font-semibold"
                       >
-                        <Star size={14} className="fill-[var(--signal)] text-[var(--signal)]" aria-hidden />
-                        {s.label}
+                        <Star size={14} className="shrink-0 fill-[var(--signal)] text-[var(--signal)]" aria-hidden />
+                        <span className="truncate">{shortStopName(s.label)}</span>
                       </button>
                       <button
                         type="button"
@@ -2715,9 +2765,13 @@ export function App() {
             {planResult && plannedFor && !planMutation.isPending && (
               <section id="journey-results" aria-label="Journey options" className="mt-8 scroll-mt-24 space-y-3">
                 <h2 className="font-display flex flex-wrap items-center gap-x-2 gap-y-1 text-[1.4rem] font-extrabold tracking-tight">
-                  <span>{planResult.fromName ?? plannedFor.from.label}</span>
-                  <ArrowRight size={19} strokeWidth={2.75} className="text-[var(--teal)]" aria-hidden />
-                  <span>{planResult.toName ?? plannedFor.to.label}</span>
+                  <span className="max-w-full truncate" title={planResult.fromName ?? plannedFor.from.label}>
+                    {shortStopName(planResult.fromName ?? plannedFor.from.label)}
+                  </span>
+                  <ArrowRight size={19} strokeWidth={2.75} className="shrink-0 text-[var(--teal)]" aria-hidden />
+                  <span className="max-w-full truncate" title={planResult.toName ?? plannedFor.to.label}>
+                    {shortStopName(planResult.toName ?? plannedFor.to.label)}
+                  </span>
                 </h2>
                 {planResult.error && planResult.errorKind === "unavailable" && (
                   <div className="rounded-[20px] bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
@@ -2871,7 +2925,7 @@ export function App() {
                 </h2>
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
                   {nearbyQuery.data.landmark && (
-                    <p className="text-sm text-[var(--dim)]">Near {nearbyQuery.data.landmark}</p>
+                    <p className="text-sm text-[var(--dim)]" title={nearbyQuery.data.landmark}>Near {shortStopName(nearbyQuery.data.landmark)}</p>
                   )}
                   <button
                     type="button"
@@ -2920,10 +2974,11 @@ export function App() {
                               type="button"
                               aria-label={`Spot ${s.name} on the map`}
                               aria-pressed={nearbySel === i}
+                              title={s.name}
                               onClick={() => setNearbySel(i)}
-                              className="font-display text-left text-lg font-bold leading-snug"
+                              className="font-display block w-full truncate text-left text-lg font-bold leading-snug"
                             >
-                              {s.name}
+                              {nearbyDisplay[i]}
                             </button>
                             <p className="tnum mt-0.5 text-sm text-[var(--dim)]">
                               {s.walkM !== null && `${s.walkM >= 1000 ? `${(s.walkM / 1000).toFixed(1)} km` : `${s.walkM} m`} away`}
@@ -3087,6 +3142,12 @@ export function App() {
               const pillDirs = mainDirs.length > 0
                 ? mainDirs
                 : dirs.map((d, i) => ({ d, i })).slice(0, 4);
+              const pillDisplay = shortStopNames(pillDirs.map(({ d }) => d.towards));
+              const dirDisplay = stopDisplayNames([
+                ...dir.stops.map((stop) => stop.name), dir.towards,
+              ]);
+              const dn = (name: string | null | undefined) =>
+                name ? (dirDisplay.get(name) ?? shortStopName(name)) : name;
               return (
                 <div className="mt-7">
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
@@ -3095,25 +3156,26 @@ export function App() {
                       <p className="font-display text-lg font-bold">Towards:</p>
                       {pillDirs.length > 1 ? (
                         <div className="mt-1.5 flex flex-wrap gap-2" role="group" aria-label="Route direction">
-                          {pillDirs.map(({ d, i }) => (
+                          {pillDirs.map(({ d, i }, pillIdx) => (
                             <button
                               key={i}
                               type="button"
                               aria-pressed={routeDirection === i}
                               aria-label={`Direction towards ${d.towards ?? i + 1}`}
+                              title={d.towards ?? undefined}
                               onClick={() => { setRouteDirection(i); setRouteStopSel(null); }}
-                              className={`rounded-full px-4 py-1.5 font-bold ring-1 transition-colors ${
+                              className={`max-w-full truncate rounded-full px-4 py-1.5 font-bold ring-1 transition-colors ${
                                 routeDirection === i
                                   ? "bg-[var(--accent)] text-white ring-[var(--accent)]"
                                   : "text-white/90 ring-white/35 active:bg-white/10"
                               }`}
                             >
-                              {d.towards ?? `Direction ${i + 1}`}
+                              {pillDisplay[pillIdx] || `Direction ${i + 1}`}
                             </button>
                           ))}
                         </div>
                       ) : (
-                        <p className="font-display text-lg font-extrabold">{dir.towards ?? "—"}</p>
+                        <p className="font-display truncate text-lg font-extrabold" title={dir.towards ?? undefined}>{dn(dir.towards) ?? "—"}</p>
                       )}
                     </div>
                   </div>
@@ -3126,7 +3188,7 @@ export function App() {
                   <ServiceNotice
                     firstMin={dir.firstMin}
                     lastMin={dir.lastMin}
-                    boardLabel={dir.stops[0] ? `from ${dir.stops[0].name}` : ""}
+                    boardLabel={dir.stops[0] ? `from ${dn(dir.stops[0].name)}` : ""}
                   />
 
                   <ol className="relative mt-5">
@@ -3156,18 +3218,19 @@ export function App() {
                           type="button"
                           aria-label={`Spot ${s.name} on the map`}
                           aria-pressed={routeStopSel === i}
+                          title={s.name}
                           onClick={() => setRouteStopSel(i)}
-                          className={`min-w-0 flex-1 text-left text-[17px] ${
+                          className={`flex min-w-0 flex-1 items-baseline gap-2 text-left text-[17px] ${
                             i === 0 || i === dir.stops.length - 1 ? "font-display font-extrabold" : "font-semibold"
                           }`}
                         >
-                          <span className="tnum mr-2 text-xs font-bold text-white/45">{i + 1}</span>
-                          {s.name}
+                          <span className="tnum shrink-0 text-xs font-bold text-white/45">{i + 1}</span>
+                          <span className="truncate">{dn(s.name)}</span>
                           {i === 0 && (
-                            <span className="ml-2 text-xs font-bold uppercase tracking-wide text-white/45">starts</span>
+                            <span className="shrink-0 text-xs font-bold uppercase tracking-wide text-white/45">starts</span>
                           )}
                           {i === dir.stops.length - 1 && (
-                            <span className="ml-2 text-xs font-bold uppercase tracking-wide text-white/45">ends</span>
+                            <span className="shrink-0 text-xs font-bold uppercase tracking-wide text-white/45">ends</span>
                           )}
                         </button>
                         <button
@@ -3208,8 +3271,8 @@ export function App() {
                         <BellRing size={20} strokeWidth={2.5} aria-hidden />
                       </span>
                       <span className="min-w-0">
-                        <span className="font-display block font-black leading-tight tracking-tight">
-                          Notify me at {dir.stops[routeStopSel]?.name}
+                        <span className="font-display block truncate font-black leading-tight tracking-tight" title={dir.stops[routeStopSel]?.name}>
+                          Notify me at {dn(dir.stops[routeStopSel]?.name)}
                         </span>
                         <span className="mt-0.5 block text-sm leading-snug text-white/85">
                           Already on this bus? Live location alerts one stop
