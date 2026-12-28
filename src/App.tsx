@@ -1290,7 +1290,7 @@ function LegRow({ leg, isFirstBus, alsoRoutes, display }: {
           </p>
           <p className="font-display mt-1.5 truncate text-[1.35rem] font-extrabold leading-tight tracking-tight" title={leg.board ?? undefined}>{dn(leg.board)}</p>
           {leg.boardHint && (
-            <p className="mt-0.5 truncate text-sm font-bold text-[var(--signal)]">{leg.boardHint}</p>
+            <p className="mt-0.5 text-sm font-bold leading-snug text-[var(--signal)]">{leg.boardHint}</p>
           )}
           <p className="mt-1 text-sm leading-relaxed text-white/70">
             {alsoRoutes && alsoRoutes.length > 1 ? (
@@ -2500,13 +2500,26 @@ export function App() {
   const nearbyShown = nearbyAll.slice(0, 10);
   const nearbyDisplay = shortStopNames(nearbyShown.map((stop) => stop.name));
   // Sub-labels for duplicate names in the shown list ("opposite
-  // Indian Oil petrol pump", "towards ECIL X Road"). The server
-  // computes them per full stop name; here the shown (shortened)
-  // names decide, so a hint never appears without its twin on
-  // screen, and shortened-name collisions the server could not see
-  // still get Stop A / Stop B instead of two identical cards.
+  // Indian Oil petrol pump", "Stop A"). The server computes them
+  // per full stop name; here the shown (shortened) names decide, so
+  // a hint never appears without its twin on screen. Sparse edges
+  // past the 120 m landmark gate get no landmark — that blank is
+  // fine only because this fallback always distinguishes the
+  // duplicates: shortened-name collisions the server could not see,
+  // and any server hint that would repeat in the shown group, get
+  // Stop A / Stop B tags. Every duplicate card ends up with a
+  // distinct, non-blank sub-label.
   const nearbyHints: (string | null)[] = nearbyShown.map(() => null);
   {
+    const stopTag = (rank: number) => {
+      let n = rank;
+      let letters = "";
+      do {
+        letters = String.fromCharCode(65 + (n % 26)) + letters;
+        n = Math.floor(n / 26) - 1;
+      } while (n >= 0);
+      return `Stop ${letters}`;
+    };
     const groups = new Map<string, number[]>();
     nearbyDisplay.forEach((display, i) => {
       const key = (display ?? "").toLowerCase();
@@ -2517,13 +2530,39 @@ export function App() {
     for (const positions of groups.values()) {
       if (positions.length < 2) continue;
       const serverHints = positions.map((i) => nearbyShown[i]?.hint ?? null);
+      const used = new Set<string>();
+      const needsTag: number[] = [];
       positions.forEach((pos, order) => {
         const hint = serverHints[order];
-        nearbyHints[pos] =
-          hint && serverHints.filter((h) => h === hint).length === 1
-            ? hint
-            : `Stop ${String.fromCharCode(65 + order)}`;
+        if (hint && serverHints.filter((h) => h === hint).length === 1) {
+          nearbyHints[pos] = hint;
+          used.add(hint);
+        } else {
+          needsTag.push(pos);
+        }
       });
+      // Tags in fixed physical order (coordinates, then name), not
+      // distance order, so a curb keeps its tag from any approach;
+      // skip any tag a kept server hint already uses, so a fallback
+      // can never read identically to its twin's label.
+      needsTag.sort((a, b) => {
+        const sa = nearbyShown[a];
+        const sb = nearbyShown[b];
+        const aLat = sa?.lat ?? 0;
+        const bLat = sb?.lat ?? 0;
+        if (aLat !== bLat) return aLat - bLat;
+        const aLon = sa?.lon ?? 0;
+        const bLon = sb?.lon ?? 0;
+        if (aLon !== bLon) return aLon - bLon;
+        return (sa?.name ?? "").localeCompare(sb?.name ?? "") || a - b;
+      });
+      let rank = 0;
+      for (const pos of needsTag) {
+        while (used.has(stopTag(rank))) rank++;
+        nearbyHints[pos] = stopTag(rank);
+        used.add(stopTag(rank));
+        rank++;
+      }
     }
   }
 
@@ -3011,7 +3050,7 @@ export function App() {
                               {nearbyDisplay[i]}
                             </button>
                             {nearbyHints[i] && (
-                              <p className="mt-0.5 truncate text-sm font-bold text-[var(--signal)]">
+                              <p className="mt-0.5 text-sm font-bold leading-snug text-[var(--signal)]">
                                 {nearbyHints[i]}
                               </p>
                             )}

@@ -9,7 +9,7 @@ A phone-first web app for Hyderabad's TGSRTC city bus network. Enter where you a
 - **Transit loading screen** — the app opens on the Transit logo (green route lines with stop dots on black) for about a second, then fades into the planner; tap to skip it.
 - **Transit emblem icon** — the T emblem (green, yellow and red route lines with stop dots on black) is the home-screen, PWA and favicon icon, so it stays readable at small sizes where the full wordmark would not.
 - **Plan** — direct buses first, then sensible one/two-change journeys, with the exact boarding stop, alternative buses on the same stretch, stop-by-stop directions, and a road-traced route map.
-- **Nearby** — bus stops around your current location within a 0–3 km radius, with walking distance and the routes serving each stop. When two stops share a name (opposite sides of the road), a sub-label tells them apart the phone-call way — "opposite Indian Oil petrol pump", "beside Lakshmikala cinema" — scored by landmark category and distance from OpenStreetMap data, with "Stop A / Stop B" as the fallback when no landmark is trustworthy. The same hint appears on the Plan boarding stop.
+- **Nearby** — bus stops around your current location within a 0–3 km radius, with walking distance and the routes serving each stop. When two stops share a name (opposite sides of the road), a sub-label tells them apart the phone-call way — "opposite Indian Oil petrol pump", "beside Lakshmikala cinema" — scored by landmark category and distance from OpenStreetMap data under a two-pass gate (strict first; then, only where strict found nothing, a lower floor for bank/hospital/school and restated-name landmarks whose beside/opposite preposition separates the twins), with "Stop A / Stop B" as the fallback when no landmark is trustworthy. The same hint appears on the Plan boarding stop.
 - **Routes** — look up any route number to see every stop in each direction on a line diagram and map.
 - **Stop alerts** — start alerts for a journey (or after boarding a bus) and the app tracks your location, warns you one stop before yours, and tells you when to get down with sound, voice, and vibration. The live navigator is a compact card on a pitch-black screen to save OLED battery.
 - **Service-window heads-up** — no full timetable, just a notice near the edges of the service day when you plan a journey or view a route: "Service starts in 35 mins" before the first bus, "Service ends in 40 mins" before the last, and "Service has ended" with the resume time after it. Nothing is shown mid-day.
@@ -123,7 +123,8 @@ See [DATA-ATTRIBUTION.md](DATA-ATTRIBUTION.md) for sources and attribution.
 │       ├── landmark-data.ts Bundled OpenStreetMap landmark hints
 │       └── runtime.ts      Browser-local saved places and recents
 ├── scripts/
-│   └── precompute-landmarks.mjs  Regenerates landmark-data.ts from OpenStreetMap
+│   ├── precompute-landmarks.mjs  Regenerates landmark-data.ts from OpenStreetMap
+│   └── landmark-diagnostics.log  Top-3 landmark candidates + scores for 15 messy stops
 ├── landmark_overrides.json       Hand-checked hints that survive regeneration
 ├── index.html
 ├── package.json
@@ -140,6 +141,7 @@ See [DATA-ATTRIBUTION.md](DATA-ATTRIBUTION.md) for sources and attribution.
 | `npm run build` | Type-check and build the production app into `dist/` |
 | `npm run preview` | Serve the production build locally |
 | `node scripts/precompute-landmarks.mjs --gtfs src/standalone/gtfs-data.ts --out src/standalone/landmark-data.ts` | Regenerate duplicate-stop landmark hints from OpenStreetMap (reads `landmark_overrides.json`) |
+| `node scripts/precompute-landmarks.mjs --gtfs src/standalone/gtfs-data.ts --diagnostics scripts/landmark-diagnostics.log` | Log top-3 landmark candidates, scores and gate pass/fail for 15 messy stops (junctions, markets, PG corridors, sparse edges) without rewriting hints |
 
 ## Troubleshooting
 
