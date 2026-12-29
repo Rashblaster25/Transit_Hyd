@@ -32,6 +32,76 @@ const GENERIC_WORDS = new Set([
   "block", "stage", "extension", "north", "south", "east", "west",
 ]);
 
+/* Metro station names are never shortened: they are the names on
+   the station boards and train destination displays, and bus-stop
+   abbreviations mangle them ("MG Bus Station" -> "MG Bus Stn",
+   "Road No 5 Jubilee Hills" -> "Rd No 5 Jubilee Hills",
+   "RTC Cross Roads" -> "RTC X Rd"). Keep in sync with
+   server/src/metro-data.ts (57 stations). */
+const METRO_STATION_NAMES = new Set([
+  "Ameerpet",
+  "Assembly",
+  "Balanagar",
+  "Begumpet",
+  "Bharat Nagar",
+  "Chaitanyapuri",
+  "Chikkadpally",
+  "Dilsukhnagar",
+  "Durgam Cheruvu",
+  "ESI Hospital",
+  "Erragadda",
+  "Gandhi Bhavan",
+  "Gandhi Hospital",
+  "HITEC City",
+  "Habsiguda",
+  "Irrum Manzil",
+  "JBS Parade Ground",
+  "JNTU College",
+  "Jubilee Hills Check Post",
+  "KPHB Colony",
+  "Khairatabad",
+  "Kukatpally",
+  "LB Nagar",
+  "Lakdi-ka-pul",
+  "MG Bus Station",
+  "Madhapur",
+  "Madhura Nagar",
+  "Malakpet",
+  "Mettuguda",
+  "Miyapur",
+  "Moosapet",
+  "Musarambagh",
+  "Musheerabad",
+  "NGRI",
+  "Nagole",
+  "Nampally",
+  "Narayanguda",
+  "New Market",
+  "Osmania Medical College",
+  "Parade Ground",
+  "Paradise",
+  "Peddamma Gudi",
+  "Prakash Nagar",
+  "Punjagutta",
+  "RTC Cross Roads",
+  "Raidurg",
+  "Rasoolpura",
+  "Road No 5 Jubilee Hills",
+  "SR Nagar",
+  "Secunderabad East",
+  "Secunderabad West",
+  "Stadium",
+  "Sultan Bazaar",
+  "Tarnaka",
+  "Uppal",
+  "Victoria Memorial",
+  "Yusufguda",
+]);
+
+function isMetroStationName(name: string): boolean {
+  return METRO_STATION_NAMES.has(name.replace(/\s+/g, " ").trim());
+}
+
 function hasProperToken(name: string): boolean {
   return name
     .split(/[^A-Za-z]+/)
@@ -170,6 +240,7 @@ function shortenCleaned(cleaned: string): string {
 /** Short display form of one stop name (full name stays underneath). */
 export function shortStopName(name: string | null | undefined): string {
   if (!name) return "";
+  if (isMetroStationName(name)) return name.replace(/\s+/g, " ").trim();
   return shortenCleaned(cleanStopName(name));
 }
 
@@ -188,6 +259,7 @@ export function shortStopNames(
 ): string[] {
   const originals = names.map((n) => (n ?? "").replace(/\s+/g, " ").trim());
   const tiers = originals.map((original) => {
+    if (isMetroStationName(original)) return [original, original, original];
     const cleaned = cleanStopName(original);
     return [shortenCleaned(cleaned), cleaned, original];
   });

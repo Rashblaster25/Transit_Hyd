@@ -27,10 +27,35 @@ project is not affiliated with or endorsed by TGSRTC.
   Hyderabad Metro lines (Red, Blue, Green; 57 stations) — station order
   and coordinates from the OpenStreetMap route relations (Red 8297636,
   Blue 8297688, Green 10692235), fetched via the OSM API on
-  28 December 2026. Same ODbL terms as the map data below. Metro ride
+  28 December 2026. Same ODbL terms as the map data below.
+- `src/metro-track-data.ts` is the track geometry of the same three
+  lines (the relations' way members, stitched in running order and
+  simplified at 6 m by `scripts/precompute-metro-track.mjs`), fetched
+  via the OSM API on 29 December 2026, so metro legs on the route map
+  follow the actual alignment between stations instead of straight
+  lines. Same ODbL terms. Metro ride
   times and headways in the app are estimates, not an official metro
   timetable. This project is not affiliated with or endorsed by HMRL/L&T
   Metro Rail Hyderabad.
+
+## Hyderabad MMTS (separate track, backup mode only)
+
+- `src/standalone/mmts-data.ts` is a bundled snapshot for the opt-in
+  MMTS backup mode (off by default; not part of the scheduled
+  bus/metro pushes). Station order/codes for the core corridors were
+  cross-checked against
+  <https://en.wikipedia.org/wiki/Falaknuma%E2%80%93Lingampalli_route>
+  and <https://www.trainhelp.in/hyderabad-mmts-local-train-time-table/>;
+  station coordinates are OpenStreetMap railway station nodes fetched
+  via the Overpass API on 29 December 2026 (same ODbL terms as below).
+- The timetable is termini departure/arrival times from the
+  trainhelp.in compilation above (accessed 29 December 2026). It is
+  not an official South Central Railway feed; intermediate-station
+  times are interpolated and shown as scheduled windows. Confirm on
+  NTES or the station board before travelling. Medchal/Umdanagar
+  extension services are not included yet. This project is not
+  affiliated with or endorsed by South Central Railway / Indian
+  Railways.
 
 ## Maps and road tracing
 

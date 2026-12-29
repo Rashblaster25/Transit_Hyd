@@ -8,11 +8,12 @@ A phone-first web app for Hyderabad's TGSRTC city bus network. Enter where you a
 
 - **Transit loading screen** — the app opens on the Transit logo (green route lines with stop dots on black) for about a second, then fades into the planner; tap to skip it.
 - **Transit emblem icon** — the T emblem (green, yellow and red route lines with stop dots on black) is the home-screen, PWA and favicon icon, so it stays readable at small sizes where the full wordmark would not.
-- **Plan** — direct buses and metro-first multimodal journeys (walk/bus + metro + last-mile bus) ranked on honest total time: metro leads only when it genuinely wins, and a better direct bus still leads with the metro way shown for comparison. Exact boarding stop/station, alternative buses on the same stretch, step-by-step directions, and a route map (bus legs road-traced, metro legs in line colour).
+- **Plan** — direct buses and multimodal journeys (walk/bus + metro + last-mile bus) ranked simplest-first: vehicle changes carry a heavy penalty (a metro interchange much less), so the route with fewer changes leads unless another is faster by more than the penalty, with honest totals shown either way. Every walk leg is surfaced explicitly as its own pill — "~12 min walk · 878 m to Secunderabad West" (road-factored: the 703 m straight line is ~878 m on foot) — in the journey card, the step-by-step directions and the station strip, never hidden inside a change pill. Exact boarding stop/station, alternative buses on the same stretch, and a route map (bus legs road-traced, metro legs following the actual track alignment between stations, in line colour).
 - **Nearby** — bus stops and metro stations (with line-colour dots) around your current location within a 0–3 km radius, with walking distance and the routes serving each stop. When two stops share a name (opposite sides of the road), a sub-label tells them apart the phone-call way — "opposite Indian Oil petrol pump", "beside Lakshmikala cinema" — scored by landmark category and distance from OpenStreetMap data under a two-pass gate (strict first; then, only where strict found nothing, a lower floor for bank/hospital/school and restated-name landmarks whose beside/opposite preposition separates the twins), with "Stop A / Stop B" as the fallback when no landmark is trustworthy. The same hint appears on the Plan boarding stop.
 - **Routes** — look up any bus route number to see every stop in each direction on a line diagram and map, plus the three Hyderabad Metro lines (Red Miyapur–LB Nagar, Blue Nagole–Raidurg, Green JBS Parade Ground–MG Bus Station; 57 stations, bundled offline) as line-colour diagrams with interchanges marked. Metro stations and lines are searchable in Plan, Nearby and Routes.
-- **Stop alerts** — start alerts for a journey (bus, metro, or mixed; or after boarding) and the app tracks your location leg by leg, warns you one stop/station before yours and at changes, and tells you when to get down with sound, voice, and vibration. Metro GPS dropouts keep the last known station, with a manual Next station tap. The live navigator is a compact card on a pitch-black screen to save OLED battery.
+- **Stop alerts** — start alerts for a journey (bus, metro, walk, or mixed; or after boarding) and the app tracks your location leg by leg with progress-based, monotonic stop advancement: a GPS dropout across your stop fast-forwards the card (inferred ready/get-down/passed) instead of freezing it, an elapsed-time fallback nudges short hops through a blackout, and legs auto-advance past an interchange on movement evidence — the Deboarded tap is an override, so a missed tap never kills later alerts. Walk legs never show riding telemetry, and the ETA is EMA-smoothed with hysteresis so it cannot swing wildly. Alerts land with sound and voice (plus vibration where the platform has it — iPhone Safari does not, so the card says "No buzz" and offers a one-tap Test ring before boarding). The live navigator is a compact card on a pitch-black screen to save OLED battery. Synthetic messy-trip traces: `bun scripts/simulate-ride-tracking.ts`.
 - **Service-window heads-up** — no full timetable, just a notice near the edges of the service day when you plan a journey or view a route: "Service starts in 35 mins" before the first bus, "Service ends in 40 mins" before the last, and "Service has ended" with the resume time after it. Nothing is shown mid-day.
+- **MMTS backup mode (separate track — not in the scheduled bus/metro pushes)** — an opt-in "Include MMTS" toggle in Plan, **off by default** on every load, so bus+metro behaviour is unchanged until you turn it on. MMTS shares tracks with express/freight and is often held 20–30 min or cancelled, so it is treated as honest backup/budget rail (₹5–₹11), never turn-up-and-go: a heavy uncertainty penalty in ranking, scheduled departure windows only (never "every X min") with "confirm on NTES/station board" on the card, tight station-walk caps with awkward approaches over 500 m flagged, and bus transfers only at the manual interchange links Secunderabad, Begumpet and Kacheguda (road-factored walk + entrance hint). Core corridors (Lingampalli–Falaknuma via Secunderabad, Hyderabad Deccan–Lingampalli, Hyderabad Deccan–Falaknuma) are bundled offline in `src/standalone/mmts-data.ts` — keep that file and the MMTS-marked sections flagged separate when syncing; station approaches still need real-world verification in Hyderabad before any deploy decision.
 - **Works through data outages** — a bundled copy of the official TGSRTC timetable answers planning, nearby stops, route lookup, and frequencies even when the live bus-data service is unreachable.
 
 Times are timetable-based, not live tracking. Bus ride times are estimates from route distance at typical city-bus speeds; metro times use station spacing and typical headways.
@@ -91,7 +92,7 @@ Vite prints both a local URL and a network URL. Open the network URL on the phon
 1. Plan a journey and tap **Notify me when to get down**, or open a route, tap your stop, and choose the notify option after boarding.
 2. Allow location access when the browser asks.
 3. Keep the app open while riding. A web app cannot track your location after it is closed.
-4. **Ring** controls sound and spoken announcements. **Alert** controls vibration.
+4. **Ring** controls sound and spoken announcements. **Alert** controls vibration where available; on iPhone Safari there is no vibration API, so it reads **No buzz** — use **Test ring before you board** and keep the silent switch off.
 5. Tap **Deboarded** when you get down.
 
 If the page reloads mid-ride, the active ride is restored from local storage and tracking resumes.
@@ -115,6 +116,8 @@ See [DATA-ATTRIBUTION.md](DATA-ATTRIBUTION.md) for sources and attribution.
 │   ├── App.tsx             Plan / Nearby / Routes UI and stop alerts
 │   ├── api.ts              Typed in-browser action client
 │   ├── components/         Leaflet map and safe-area components
+│   ├── metro-track.ts      Slices bundled track geometry between metro stations
+│   ├── metro-track-data.ts Bundled OpenStreetMap metro track geometry (3 lines)
 │   └── standalone/
 │       ├── actions.ts      Journey-planning engine
 │       ├── local-gtfs.ts   Offline timetable queries
@@ -125,6 +128,7 @@ See [DATA-ATTRIBUTION.md](DATA-ATTRIBUTION.md) for sources and attribution.
 │       └── runtime.ts      Browser-local saved places and recents
 ├── scripts/
 │   ├── precompute-landmarks.mjs  Regenerates landmark-data.ts from OpenStreetMap
+│   ├── precompute-metro-track.mjs Regenerates metro-track-data.ts from OpenStreetMap
 │   └── landmark-diagnostics.log  Top-3 landmark candidates + scores for 15 messy stops
 ├── landmark_overrides.json       Hand-checked hints that survive regeneration
 ├── index.html
@@ -142,6 +146,7 @@ See [DATA-ATTRIBUTION.md](DATA-ATTRIBUTION.md) for sources and attribution.
 | `npm run build` | Type-check and build the production app into `dist/` |
 | `npm run preview` | Serve the production build locally |
 | `node scripts/precompute-landmarks.mjs --gtfs src/standalone/gtfs-data.ts --out src/standalone/landmark-data.ts` | Regenerate duplicate-stop landmark hints from OpenStreetMap (reads `landmark_overrides.json`) |
+| `node scripts/precompute-metro-track.mjs src/metro-track-data.ts` | Regenerate bundled metro track geometry from the OpenStreetMap route relations |
 | `node scripts/precompute-landmarks.mjs --gtfs src/standalone/gtfs-data.ts --diagnostics scripts/landmark-diagnostics.log` | Log top-3 landmark candidates, scores and gate pass/fail for 15 messy stops (junctions, markets, PG corridors, sparse edges) without rewriting hints |
 
 ## Troubleshooting
