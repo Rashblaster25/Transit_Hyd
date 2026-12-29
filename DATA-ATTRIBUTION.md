@@ -21,6 +21,17 @@ Timetable information can change. Check local stop information before
 travelling, and allow extra time for traffic and service changes. This
 project is not affiliated with or endorsed by TGSRTC.
 
+## Hyderabad Metro network
+
+- `src/standalone/metro-data.ts` is a bundled snapshot of the three
+  Hyderabad Metro lines (Red, Blue, Green; 57 stations) — station order
+  and coordinates from the OpenStreetMap route relations (Red 8297636,
+  Blue 8297688, Green 10692235), fetched via the OSM API on
+  28 December 2026. Same ODbL terms as the map data below. Metro ride
+  times and headways in the app are estimates, not an official metro
+  timetable. This project is not affiliated with or endorsed by HMRL/L&T
+  Metro Rail Hyderabad.
+
 ## Maps and road tracing
 
 - Map data © OpenStreetMap contributors, available under the Open Database

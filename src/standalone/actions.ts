@@ -48,6 +48,18 @@ import {
   type LocalPattern,
 } from "./local-gtfs";
 import { boardHint, duplicateHints } from "./landmark";
+import {
+  METRO_EVERY_MIN,
+  METRO_LINES,
+  METRO_WAIT_MIN,
+  METRO_CHANGE_WALK_MIN,
+  findMetroStation,
+  metroLine,
+  metroPath,
+  metroStationsNear,
+  searchMetroStations,
+  type MetroStation,
+} from "./metro-data";
 
 const API = "https://api.reclaim.city/transit/v1";
 const SYSTEM = "hyderabad";
@@ -170,7 +182,7 @@ function waitMinFor(everyMin: number | null): number {
 // The bundled timetable answers instantly for real stops; the live
 // service is only asked about names it alone knows (landmarks). Only
 // successes are cached — caching a failure during an outage used to
-// poison lookups for the life of the page session.
+// poison lookups for the page session.
 const coordCache = new Map<string, { lat: number; lon: number }>();
 async function stopCoords(name: string): Promise<{ lat: number; lon: number } | null> {
   const local = localStopCoords(name);
@@ -197,7 +209,7 @@ async function stopCoords(name: string): Promise<{ lat: number; lon: number } | 
   return null;
 }
 
-// Route stop-lists are static timetable data; cache per page session.
+// Route stop-lists are static timetable data; cache per process.
 const routeCache = new Map<string, Promise<Record<string, unknown>>>();
 function fetchRoute(route: string): Promise<Record<string, unknown>> {
   const key = route.toUpperCase();
@@ -240,6 +252,14 @@ async function resolvePlace(query: string): Promise<ResolveResult> {
       return { kind: "place", place: { name: null, lat, lon, query }, offline: false };
     }
     return { kind: "not_found" };
+  }
+  const metroStation = findMetroStation(query);
+  if (metroStation) {
+    return {
+      kind: "place",
+      place: { name: metroStation.name, lat: metroStation.lat, lon: metroStation.lon, query },
+      offline: false,
+    };
   }
   const local = localResolve(query);
   try {
@@ -432,11 +452,18 @@ const placeSchema = z.object({
   lat: z.number().nullable(),
   lon: z.number().nullable(),
   tripsPerDay: z.number().nullable(),
+  /** Metro lines serving this place when it is a metro station
+   *  (interchanges carry both colours); empty for bus stops. */
+  metroLines: z.array(z.string()),
 });
 
 const legSchema = z.object({
-  kind: z.enum(["bus", "walk"]),
+  kind: z.enum(["bus", "walk", "metro"]),
   bus: z.string().nullable(),
+  /** Metro line id ("red" | "blue" | "green") on a metro leg. */
+  metroLine: z.string().nullable(),
+  /** Where a walk leg is heading ("Tarnaka station"), when known. */
+  walkTo: z.string().nullable(),
   towards: z.string().nullable(),
   board: z.string().nullable(),
   /** Landmark sub-label telling this boarding stop apart from its
@@ -505,9 +532,42 @@ function legBoardHint(
   return board && lat !== null && lon !== null ? boardHint(board, lat, lon) : null;
 }
 
-function walkLeg(role: string, m: number): Leg {
+/* Ranking penalty per vehicle change, in minute-equivalents, on
+ * top of honest total time: changing vehicles means a new stop
+ * to find and a new wait, so it counts against a journey, but a
+ * quicker multi-change option can still lead. */
+const VEHICLE_CHANGE_PENALTY_MIN = 10;
+const METRO_INTERCHANGE_PENALTY_MIN = 10;
+
+function changePenaltyMin(legs: Leg[]): number {
+  const vehicles = legs.filter((l) => l.kind !== "walk");
+  let penalty = 0;
+  for (let i = 1; i < vehicles.length; i++) {
+    const prev = vehicles[i - 1];
+    const next = vehicles[i];
+    if (!prev || !next) continue;
+    penalty += prev.kind === "metro" && next.kind === "metro"
+      ? METRO_INTERCHANGE_PENALTY_MIN
+      : VEHICLE_CHANGE_PENALTY_MIN;
+  }
+  return penalty;
+}
+
+/** One ranking score for every journey kind, so bus-only, metro and
+ *  mixed options compete on the same terms: honest total time, the
+ *  change penalty above, a mild dislike of walking, and a small
+ *  simplicity credit for a direct bus. */
+function journeyScore(option: JourneyOption): number {
+  const isDirectBus = option.changes === 0 && option.legs.some((l) => l.kind === "bus");
+  return (option.totalMin ?? 999) +
+    changePenaltyMin(option.legs) +
+    (option.walkMin ?? 0) * 0.15 -
+    (isDirectBus ? 4 : 0);
+}
+
+function walkLeg(role: string, m: number, walkTo: string | null = null): Leg {
   return {
-    kind: "walk", bus: null, towards: null, board: null, boardHint: null,
+    kind: "walk", bus: null, metroLine: null, walkTo, towards: null, board: null, boardHint: null,
     boardLat: null, boardLon: null,
     alight: null, alightLat: null, alightLon: null, stops: null, everyMin: null,
     rideMin: null, alsoWorks: [], walkMin: walkMinFor(m), walkM: m, walkRole: role,
@@ -543,7 +603,7 @@ function directOption(group: DirectRoute[]): JourneyOption {
     walkTotal += walkMinFor(primary.walkFromM);
   }
   legs.push({
-    kind: "bus", bus: primary.route, towards: primary.towards,
+    kind: "bus", bus: primary.route, metroLine: null, walkTo: null, towards: primary.towards,
     board: primary.board,
     boardHint: legBoardHint(primary.board, primary.boardLat, primary.boardLon),
     boardLat: primary.boardLat, boardLon: primary.boardLon,
@@ -768,6 +828,8 @@ function busLegFromRide(ride: PatternRide): Leg {
   return {
     kind: "bus",
     bus: ride.pattern.route,
+    metroLine: null,
+    walkTo: null,
     towards: ride.pattern.towards,
     board: boardStop?.name ?? null,
     boardHint: legBoardHint(boardStop?.name ?? null, boardStop?.lat ?? null, boardStop?.lon ?? null),
@@ -908,7 +970,7 @@ function localTransferOptions(
         const rideTotal = ride1.rideMin + ride2.rideMin;
         const total = walkTotal + waitTotal + rideTotal;
         candidates.push({
-          score: total + 20 + walkTotal * 0.3,
+          score: total + VEHICLE_CHANGE_PENALTY_MIN + walkTotal * 0.3,
           option: {
             label: "1 change",
             totalMin: total,
@@ -975,7 +1037,295 @@ function localPlan(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
       legs: [walkLeg("egress", walkM)],
     });
   }
-  return options.slice(0, 4);
+  return mergeMetroOptions(options, from, to);
+}
+
+/* ---------------- Metro + bus multimodal planning ----------------
+   Hyderabad Metro (bundled offline in metro-data.ts) combined with
+   the bus timetable: walk or bus to a station, metro across the
+   city, then walk or a last-mile bus. Metro only leads when it
+   genuinely wins on total time — walk, bus wait, metro headway
+   wait and interchange penalties all count — and a direct bus that
+   is genuinely better still leads, with the metro option shown
+   below it for honest comparison (and vice versa). */
+
+interface AccessPlan {
+  legs: Leg[];
+  totalMin: number;
+  walkMin: number;
+  waitMin: number;
+  rideMin: number;
+  vehicle: boolean;
+  key: string;
+}
+
+/** Longest walk allowed between a bus stop and the metro station it
+ *  feeds (or the reverse). The walk time is counted in the total,
+ *  so allowing it never makes a journey look faster than it is. */
+const STATION_WALK_TRANSFER_MAX_M = 500;
+
+/** Best direct-bus ride between two places as an access/egress leg
+ *  group ("flag down any of these" over the same board/alight).
+ *  `stationEnd` says which end is the metro station, so the
+ *  walk-transfer cap above applies to that end's stop. */
+function busAccessPlan(
+  from: ResolvedPlace,
+  to: ResolvedPlace,
+  walkEndTo: string | null,
+  stationEnd: "from" | "to",
+): AccessPlan | null {
+  const routes = localDirectRoutes(from, to).filter((r) =>
+    (stationEnd === "to" ? r.walkToM : r.walkFromM) <= STATION_WALK_TRANSFER_MAX_M,
+  );
+  if (routes.length === 0) return null;
+  const regular = routes.some((r) => r.tripsPerDay >= 10)
+    ? routes.filter((r) => r.tripsPerDay >= 5)
+    : routes;
+  const totalOf = (r: DirectRoute) =>
+    (r.walkFromM > 200 ? walkMinFor(r.walkFromM) : 0) +
+    waitMinFor(r.everyMin) +
+    r.rideMin +
+    (r.walkToM > 200 ? walkMinFor(r.walkToM) : 0);
+  const primary = [...regular].sort((a, b) => totalOf(a) - totalOf(b))[0];
+  if (!primary) return null;
+  const group = regular.filter(
+    (r) => r.board.toLowerCase() === primary.board.toLowerCase() &&
+      r.alight.toLowerCase() === primary.alight.toLowerCase(),
+  );
+  const freqPerHour = group.reduce(
+    (sum, r) => sum + (r.everyMin && r.everyMin > 0 ? 60 / r.everyMin : 0),
+    0,
+  );
+  const combinedEvery = freqPerHour > 0 ? Math.max(2, Math.round(60 / freqPerHour)) : primary.everyMin;
+  const wait = waitMinFor(combinedEvery);
+  const legs: Leg[] = [];
+  let walkTotal = 0;
+  if (primary.walkFromM > 200) {
+    legs.push(walkLeg("access", primary.walkFromM, primary.board));
+    walkTotal += walkMinFor(primary.walkFromM);
+  }
+  const alsoWorks = [...new Set(group.map((r) => r.route))]
+    .filter((r) => r !== primary.route)
+    .slice(0, 5);
+  legs.push({
+    kind: "bus", bus: primary.route, metroLine: null, walkTo: null,
+    towards: primary.towards,
+    board: primary.board,
+    boardHint: legBoardHint(primary.board, primary.boardLat, primary.boardLon),
+    boardLat: primary.boardLat, boardLon: primary.boardLon,
+    alight: primary.alight, alightLat: primary.alightLat, alightLon: primary.alightLon,
+    stops: primary.stops, everyMin: combinedEvery, rideMin: primary.rideMin,
+    alsoWorks,
+    walkMin: null, walkM: null, walkRole: null,
+    serviceFirstMin: primary.serviceFirstMin, serviceLastMin: primary.serviceLastMin,
+    path: primary.path,
+  });
+  if (primary.walkToM > 200) {
+    legs.push(walkLeg(walkEndTo ? "change" : "egress", primary.walkToM, walkEndTo));
+    walkTotal += walkMinFor(primary.walkToM);
+  }
+  return {
+    legs,
+    totalMin: walkTotal + wait + primary.rideMin,
+    walkMin: walkTotal,
+    waitMin: wait,
+    rideMin: primary.rideMin,
+    vehicle: true,
+    key: `bus:${primary.route}@${primary.board}>${primary.alight}`,
+  };
+}
+
+function walkAccessPlan(distM: number, walkTo: string, role: string): AccessPlan {
+  const walkM = Math.round(distM * 1.25);
+  const walkMin = distM <= 120 ? 0 : walkMinFor(walkM);
+  return {
+    legs: walkMin > 0 ? [walkLeg(role, walkM, walkTo)] : [],
+    totalMin: walkMin,
+    walkMin,
+    waitMin: 0,
+    rideMin: 0,
+    vehicle: false,
+    key: `walk:${walkTo}`,
+  };
+}
+
+/** How to reach a metro station from the origin: walk if close,
+ *  otherwise the best bus to the station, whichever is honestly
+ *  quicker (walking preferred on a near-tie — no waiting). */
+function accessToStation(from: ResolvedPlace, station: MetroStation): AccessPlan | null {
+  const distM = haversineM(from.lat, from.lon, station.lat, station.lon);
+  const walk = distM <= 1400 ? walkAccessPlan(distM, `${station.name} station`, "access") : null;
+  if (distM <= 500) return walk;
+  const bus = busAccessPlan(
+    from,
+    { name: station.name, lat: station.lat, lon: station.lon, query: station.name },
+    `${station.name} station`,
+    "to",
+  );
+  if (!bus) return walk;
+  if (!walk) return bus;
+  return bus.totalMin + 4 < walk.totalMin ? bus : walk;
+}
+
+/** How to get from a metro station to the destination. */
+function egressFromStation(station: MetroStation, to: ResolvedPlace): AccessPlan | null {
+  const distM = haversineM(station.lat, station.lon, to.lat, to.lon);
+  const walk = distM <= 1400
+    ? walkAccessPlan(distM, to.name ?? "your destination", "egress")
+    : null;
+  if (distM <= 500) return walk;
+  const bus = busAccessPlan(
+    { name: station.name, lat: station.lat, lon: station.lon, query: station.name },
+    to,
+    null,
+    "from",
+  );
+  if (!bus) return walk;
+  if (!walk) return bus;
+  return bus.totalMin + 4 < walk.totalMin ? bus : walk;
+}
+
+function metroOptions(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
+  // Wide enough that the station a rider would actually use is in
+  // the list even when several nearer stations sit on the wrong
+  // line (from Vayupuri, Secunderabad West is only the 7th-nearest
+  // station, behind six Blue/Green alternatives).
+  const entryCandidates = metroStationsNear(from.lat, from.lon, 10000).slice(0, 10);
+  const exitCandidates = metroStationsNear(to.lat, to.lon, 10000).slice(0, 10);
+  if (entryCandidates.length === 0 || exitCandidates.length === 0) return [];
+  const accessByStation = new Map<string, AccessPlan | null>();
+  for (const { station } of entryCandidates) {
+    accessByStation.set(station.name, accessToStation(from, station));
+  }
+  const egressByStation = new Map<string, AccessPlan | null>();
+  for (const { station } of exitCandidates) {
+    egressByStation.set(station.name, egressFromStation(station, to));
+  }
+
+  const candidates: { option: JourneyOption; score: number; shape: string }[] = [];
+  for (const { station: entry } of entryCandidates) {
+    const access = accessByStation.get(entry.name);
+    if (!access) continue;
+    for (const { station: exit } of exitCandidates) {
+      if (exit.name === entry.name) continue;
+      const egress = egressByStation.get(exit.name);
+      if (!egress) continue;
+      const path = metroPath(entry.name, exit.name);
+      if (!path || path.stops < 2) continue;
+      const legs: Leg[] = [...access.legs];
+      path.legs.forEach((metroLeg, i) => {
+        if (i > 0) {
+          // Interchange: walk between platforms, then wait for the
+          // next train on the new line.
+          legs.push({
+            ...walkLeg("change", METRO_CHANGE_WALK_MIN * 72, `${metroLine(metroLeg.line).name} platform`),
+            walkMin: METRO_CHANGE_WALK_MIN,
+            walkM: null,
+          });
+        }
+        const boardStation = metroLeg.path[0];
+        const alightStation = metroLeg.path[metroLeg.path.length - 1];
+        legs.push({
+          kind: "metro", bus: null, metroLine: metroLeg.line, walkTo: null,
+          towards: metroLeg.towards,
+          board: metroLeg.board, boardHint: null,
+          boardLat: boardStation?.lat ?? null, boardLon: boardStation?.lon ?? null,
+          alight: metroLeg.alight,
+          alightLat: alightStation?.lat ?? null, alightLon: alightStation?.lon ?? null,
+          stops: metroLeg.stops, everyMin: METRO_EVERY_MIN, rideMin: metroLeg.rideMin,
+          alsoWorks: [],
+          walkMin: null, walkM: null, walkRole: null,
+          serviceFirstMin: null, serviceLastMin: null,
+          path: metroLeg.path,
+        });
+      });
+      legs.push(...egress.legs);
+      const vehicleLegs = legs.filter((l) => l.kind !== "walk");
+      const changes = Math.max(0, vehicleLegs.length - 1);
+      const interchangeMin = path.changes * (METRO_CHANGE_WALK_MIN + METRO_WAIT_MIN);
+      const waitTotal = access.waitMin + METRO_WAIT_MIN + path.changes * METRO_WAIT_MIN + egress.waitMin;
+      const walkTotal = access.walkMin + path.changes * METRO_CHANGE_WALK_MIN + egress.walkMin;
+      const rideTotal = access.rideMin + path.rideMin + egress.rideMin;
+      const total = access.totalMin + METRO_WAIT_MIN + path.rideMin + interchangeMin + egress.totalMin;
+      const parts = vehicleLegs.map((l) =>
+        l.kind === "metro" ? "Metro" : "Bus",
+      ).filter((part, i, all) => i === 0 || part !== all[i - 1]);
+      const firstBusLeg = legs.find((l) => l.kind === "bus");
+      candidates.push({
+        score: total + changePenaltyMin(legs) + walkTotal * 0.2,
+        shape: `${entry.name}>${exit.name}|${path.legs.map((l) => l.line).join(",")}|${access.key}|${egress.key}`,
+        option: {
+          label: parts.join(" + "),
+          totalMin: total,
+          walkMin: walkTotal,
+          waitMin: waitTotal,
+          rideMin: rideTotal,
+          changes,
+          everyMin: vehicleLegs[0]?.everyMin ?? METRO_EVERY_MIN,
+          nextBusAt: null,
+          serviceFirstMin: firstBusLeg?.serviceFirstMin ?? null,
+          serviceLastMin: firstBusLeg?.serviceLastMin ?? null,
+          directRoutes: [],
+          legs,
+        },
+      });
+    }
+  }
+  candidates.sort((a, b) => a.score - b.score);
+  const seenShapes = new Set<string>();
+  const perExitStation = new Map<string, number>();
+  return candidates
+    .filter((c) => {
+      // Same entry/exit stations with a different access bus is one
+      // choice to a rider, not two list entries.
+      const shape = c.shape.split("|").slice(0, 2).join("|");
+      if (seenShapes.has(shape)) return false;
+      // Cap near-duplicates through the same exit station (three
+      // ways to reach Nagole and then a bus) so a simpler journey
+      // through a different exit — metro all the way to LB Nagar —
+      // is never crowded out of the candidate list.
+      const exitStation = c.shape.split(">")[1]?.split("|")[0] ?? "";
+      const throughExit = perExitStation.get(exitStation) ?? 0;
+      if (throughExit >= 2) return false;
+      seenShapes.add(shape);
+      perExitStation.set(exitStation, throughExit + 1);
+      return true;
+    })
+    .slice(0, 5)
+    .map((c) => c.option);
+}
+
+/** Rank bus and metro options together on honest total time plus
+ *  the vehicle-change penalty. The best of each kind is kept for
+ *  comparison when it is competitive. */
+function mergeMetroOptions(
+  busOptions: JourneyOption[],
+  from: ResolvedPlace,
+  to: ResolvedPlace,
+): JourneyOption[] {
+  const walkOption = busOptions.find((o) => o.legs.every((l) => l.kind === "walk"));
+  const rest = busOptions.filter((o) => o !== walkOption);
+  const metro = metroOptions(from, to);
+  if (metro.length === 0) return busOptions;
+  const pool = [...rest, ...metro].sort((a, b) => journeyScore(a) - journeyScore(b));
+  const bestTotal = Math.min(...pool.map((o) => o.totalMin ?? 999));
+  const kept: JourneyOption[] = [];
+  let metroKept = 0;
+  const bestMetro = metro[0];
+  const bestDirectBus = rest.find(
+    (o) => o.changes === 0 && o.legs.some((l) => l.kind === "bus"),
+  );
+  for (const option of pool) {
+    if (kept.length >= 4) break;
+    const isMetro = option.legs.some((l) => l.kind === "metro");
+    if (isMetro && rest.length > 0 && metroKept >= 2) continue;
+    const isBestOfKind = option === bestMetro || option === bestDirectBus;
+    if (!isBestOfKind && (option.totalMin ?? 999) > bestTotal + 35) continue;
+    if (isBestOfKind && kept.length > 0 && (option.totalMin ?? 999) > bestTotal + 45) continue;
+    kept.push(option);
+    if (isMetro) metroKept += 1;
+  }
+  return walkOption ? [walkOption, ...kept.slice(0, 3)] : kept;
 }
 
 /** Stops ridden through on a planner leg, from the route's own stop list:
@@ -1145,7 +1495,7 @@ async function tracePath(points: TracePoint[], profile: "car" | "foot"): Promise
       }));
     })().catch(() => [] as TracePoint[]);
     traceCache.set(key, cached);
-    // Don't cache failures for the life of the page session.
+    // Don't cache failures for the page session.
     void cached.then((g) => { if (g.length === 0) traceCache.delete(key); });
   }
   return cached;
@@ -1153,10 +1503,32 @@ async function tracePath(points: TracePoint[], profile: "car" | "foot"): Promise
 
 export const Actions = {
   searchPlaces: defineAction({
-    description: "Searches Hyderabad bus stops and landmarks by name for the From/To autocomplete.",
+    description: "Searches Hyderabad bus stops, landmarks and metro stations by name for the From/To autocomplete.",
     request: z.object({ q: z.string().trim().min(1).max(80) }),
     response: z.object({ places: z.array(placeSchema) }),
     async handler(_ctx, args) {
+      // Metro stations are bundled offline and always searchable;
+      // an interchange is one entry carrying both line colours.
+      const qLower = args.q.trim().toLowerCase();
+      const metroPlaces = searchMetroStations(args.q).map((station) => ({
+        name: station.name,
+        kind: "metro",
+        lat: station.lat as number | null,
+        lon: station.lon as number | null,
+        tripsPerDay: null as number | null,
+        metroLines: station.lines as string[],
+        strong: station.name.toLowerCase() === qLower ||
+          station.name.toLowerCase().startsWith(qLower),
+      }));
+      const mergeMetro = (
+        busPlaces: { name: string; kind: string; lat: number | null; lon: number | null; tripsPerDay: number | null; metroLines: string[] }[],
+      ) => {
+        const metroNames = new Set(metroPlaces.map((m) => m.name.toLowerCase()));
+        const bus = busPlaces.filter((b) => !metroNames.has(b.name.toLowerCase()));
+        const strong = metroPlaces.filter((m) => m.strong).map(({ strong: _s, ...rest }) => rest);
+        const weak = metroPlaces.filter((m) => !m.strong).map(({ strong: _s, ...rest }) => rest);
+        return [...strong, ...bus, ...weak].slice(0, 8);
+      };
       let data: Record<string, unknown>;
       try {
         data = await apiGet("stops", { q: args.q, limit: "12" }, 4_500);
@@ -1164,16 +1536,17 @@ export const Actions = {
         // Offline autocomplete from the bundled timetable. Only when
         // that also has nothing is this an honest "couldn't search".
         const local = localSearch(args.q);
-        if (local.length === 0) throw e;
+        if (local.length === 0 && metroPlaces.length === 0) throw e;
         return {
-          places: local.map((p) => ({
+          places: mergeMetro(local.map((p) => ({
             name: p.name, kind: "stop", lat: p.lat, lon: p.lon, tripsPerDay: p.tripsPerDay,
-          })),
+            metroLines: [] as string[],
+          }))),
         };
       }
       // The feed returns twin stops (both sides of the road) under one name;
       // collapse duplicates, keeping the busiest entry per name.
-      const byName = new Map<string, { name: string; kind: string; lat: number | null; lon: number | null; tripsPerDay: number | null }>();
+      const byName = new Map<string, { name: string; kind: string; lat: number | null; lon: number | null; tripsPerDay: number | null; metroLines: string[] }>();
       for (const p of arr(data.places)) {
         const name = str(p.name);
         if (!name) continue;
@@ -1183,6 +1556,7 @@ export const Actions = {
           lat: num(p.lat),
           lon: num(p.lon),
           tripsPerDay: num(p.trips_a_day),
+          metroLines: [] as string[],
         };
         const prev = byName.get(name.toLowerCase());
         if (!prev || (entry.tripsPerDay ?? 0) > (prev.tripsPerDay ?? 0)) {
@@ -1197,18 +1571,19 @@ export const Actions = {
       });
       if (places.length === 0) {
         return {
-          places: localSearch(args.q).map((p) => ({
+          places: mergeMetro(localSearch(args.q).map((p) => ({
             name: p.name, kind: "stop", lat: p.lat, lon: p.lon, tripsPerDay: p.tripsPerDay,
-          })),
+            metroLines: [] as string[],
+          }))),
         };
       }
-      return { places: places.slice(0, 8) };
+      return { places: mergeMetro(places) };
     },
   }),
 
   planJourney: defineAction({
     description:
-      "Plans bus journeys across Hyderabad between two places (names or 'lat,lon'), putting direct no-change buses first with which stop to wait at, frequency and estimated ride time.",
+      "Plans journeys across Hyderabad between two places (names or 'lat,lon') across bus and metro: direct no-change buses and metro-first multimodal options ranked on honest total time, with which stop or station to wait at, frequency and estimated ride time.",
     request: z.object({
       from: z.string().trim().min(1).max(120),
       to: z.string().trim().min(1).max(120),
@@ -1257,7 +1632,7 @@ export const Actions = {
         const options = localPlan(from, to);
         return {
           error: options.length === 0
-            ? "No bus journey found between those places in the timetable."
+            ? "No journey found between those places in the timetable."
             : null,
           errorKind: null,
           fromName: from.name, fromLat: from.lat, fromLon: from.lon,
@@ -1286,11 +1661,19 @@ export const Actions = {
       }
       for (const r of originNearby) if (!originRoutes.has(r)) originRoutes.set(r, 999);
       const destRoutes = new Set<string>([...destDeps.map((e) => e.route), ...destNearby]);
-      const candidates = [...originRoutes.entries()]
-        .filter(([route]) => destRoutes.has(route))
-        .sort((a, b) => a[1] - b[1])
-        .slice(0, 14)
-        .map(([route]) => route);
+      const candidateSet = new Set(
+        [...originRoutes.entries()]
+          .filter(([route]) => destRoutes.has(route))
+          .sort((a, b) => a[1] - b[1])
+          .slice(0, 14)
+          .map(([route]) => route),
+      );
+      for (const local of localDirectRoutes(from, to)
+        .sort((a, b) => b.tripsPerDay - a.tripsPerDay)
+        .slice(0, 8)) {
+        candidateSet.add(local.route);
+      }
+      const candidates = [...candidateSet].slice(0, 22);
       const verified = (
         await Promise.all(candidates.map((r) => verifyDirectRoute(r, from, to, originDeps)))
       ).filter((d): d is DirectRoute => d !== null);
@@ -1348,7 +1731,7 @@ export const Actions = {
             walkTotal += wm;
             if (wm > 0) {
               legs.push({
-                kind: "walk", bus: null, towards: null, board: null, boardHint: null,
+                kind: "walk", bus: null, metroLine: null, walkTo: null, towards: null, board: null, boardHint: null,
                 boardLat: null, boardLon: null,
                 alight: null, alightLat: null, alightLon: null, stops: null, everyMin: null,
                 rideMin: null, alsoWorks: [], walkMin: wm, walkM: num(leg.walk_m),
@@ -1371,7 +1754,7 @@ export const Actions = {
           waitTotal += waitMinFor(everyMin);
           rideTotal += rideMin;
           legs.push({
-            kind: "bus", bus, towards: str(leg.towards), board,
+            kind: "bus", bus, metroLine: null, walkTo: null, towards: str(leg.towards), board,
             boardHint: legBoardHint(board, bc?.lat ?? null, bc?.lon ?? null),
             boardLat: bc?.lat ?? null, boardLon: bc?.lon ?? null, alight,
             alightLat: ac?.lat ?? null, alightLon: ac?.lon ?? null,
@@ -1408,7 +1791,7 @@ export const Actions = {
         seen.add(key);
         const total = walkTotal + waitTotal + rideTotal;
         transferOptions.push({
-          score: total + changes * 20 + walkTotal * 0.3,
+          score: total + changes * VEHICLE_CHANGE_PENALTY_MIN + walkTotal * 0.3,
           option: {
             label: changes === 0 ? "Direct · no changes" : changes === 1 ? "1 change" : `${changes} changes`,
             totalMin: total,
@@ -1436,7 +1819,7 @@ export const Actions = {
         .slice(0, directOptions.length > 0 ? 2 : 3)
         .map((t) => t.option);
 
-      const options: JourneyOption[] = [...directOptions, ...transfers];
+      let options: JourneyOption[] = [...directOptions, ...transfers];
 
       // Short hop? Walking may honestly be the simplest answer.
       const straightM = haversineM(from.lat, from.lon, to.lat, to.lon);
@@ -1457,6 +1840,10 @@ export const Actions = {
           legs: [walkLeg("egress", walkM)],
         });
       }
+
+      // Metro (bundled, offline) joins the same honest ranking:
+      // it leads only when it genuinely beats the bus on total time.
+      options = mergeMetroOptions(options, from, to);
 
       // Cross-check against the bundled timetable: if the live answer
       // has no bus journey at all, or no direct bus where the timetable
@@ -1490,7 +1877,7 @@ export const Actions = {
 
       return {
         error: options.length === 0
-          ? (str(planData.error) ?? "No bus journey found between those places in the timetable.")
+          ? (str(planData.error) ?? "No journey found between those places in the timetable.")
           : null,
         errorKind: null,
         fromName: from.name,
@@ -1506,7 +1893,7 @@ export const Actions = {
   }),
 
   nearbyStops: defineAction({
-    description: "Finds the bus stops within a search radius of a latitude/longitude, with walking distance and the routes serving each.",
+    description: "Finds the bus stops and metro stations within a search radius of a latitude/longitude, with walking distance and the routes or metro lines serving each.",
     request: z.object({
       lat: z.number().min(-90).max(90),
       lon: z.number().min(-180).max(180),
@@ -1526,9 +1913,38 @@ export const Actions = {
         walkMin: z.number().nullable(),
         routes: z.array(z.string()),
         routesCount: z.number().nullable(),
+        kind: z.string(),
+        metroLines: z.array(z.string()),
       })),
     }),
     async handler(_ctx, args) {
+      // Metro stations in radius join the same list, nearest first.
+      const withMetro = (
+        stops: {
+          name: string; hint: string | null; lat: number | null; lon: number | null;
+          walkM: number | null; walkMin: number | null; routes: string[];
+          routesCount: number | null; kind: string; metroLines: string[];
+        }[],
+      ) => {
+        const metro = metroStationsNear(args.lat, args.lon, args.radiusM).map(({ station, distM }) => {
+          const walkM = Math.round(distM * 1.25);
+          return {
+            name: station.name,
+            hint: null as string | null,
+            lat: station.lat as number | null,
+            lon: station.lon as number | null,
+            walkM: walkM as number | null,
+            walkMin: walkMinFor(walkM) as number | null,
+            routes: [] as string[],
+            routesCount: null as number | null,
+            kind: "metro",
+            metroLines: station.lines as string[],
+          };
+        });
+        return [...stops, ...metro]
+          .sort((a, b) => (a.walkM ?? 99999) - (b.walkM ?? 99999))
+          .slice(0, 40);
+      };
       const offline = () => {
         const stops = localNearby(args.lat, args.lon, args.radiusM).map((s) => {
           const walkM = Math.round(s.distM * 1.25);
@@ -1545,7 +1961,9 @@ export const Actions = {
         const hints = duplicateHints(stops);
         return {
           landmark: null,
-          stops: stops.map((s, i) => ({ ...s, hint: hints[i] ?? null })),
+          stops: withMetro(stops.map((s, i) => ({
+            ...s, hint: hints[i] ?? null, kind: "bus", metroLines: [] as string[],
+          }))),
         };
       };
       // Centre lookup first, uncaught: if the live service is down this
@@ -1634,7 +2052,9 @@ export const Actions = {
       const hints = duplicateHints(shown);
       return {
         landmark: str(near.landmark),
-        stops: shown.map((s, i) => ({ ...s, hint: hints[i] ?? null })),
+        stops: withMetro(shown.map((s, i) => ({
+          ...s, hint: hints[i] ?? null, kind: "bus", metroLines: [] as string[],
+        }))),
       };
     },
   }),
@@ -1724,7 +2144,7 @@ export const Actions = {
   }),
 
   routeStops: defineAction({
-    description: "Shows every stop on a Hyderabad bus route number, per direction, with first/last bus and trips per day.",
+    description: "Shows every stop on a Hyderabad bus route number, per direction, with first/last bus and trips per day. A metro line (Red/Blue/Green) or metro station name returns that line's stations instead.",
     request: z.object({ route: z.string().trim().min(1).max(20) }),
     response: z.object({
       error: z.string().nullable(),
@@ -1749,6 +2169,40 @@ export const Actions = {
     }),
     async handler(_ctx, args) {
       const routeName = args.route.trim().toUpperCase();
+      const metroQuery = args.route.trim().toLowerCase().replace(/\bmetro\b/g, "").trim();
+      const metroLineMatch = METRO_LINES.find(
+        (l) => metroQuery === l.id || metroQuery === `${l.id} line`,
+      );
+      const metroStationMatch = metroLineMatch ? null : findMetroStation(args.route);
+      if (metroLineMatch || metroStationMatch) {
+        const lines = metroLineMatch
+          ? [metroLineMatch]
+          : METRO_LINES.filter((l) => metroStationMatch?.lines.includes(l.id));
+        return {
+          error: null,
+          route: metroLineMatch ? metroLineMatch.name : (metroStationMatch?.name ?? null),
+          directions: lines.flatMap((line) => [
+            {
+              towards: line.stations[line.stations.length - 1]?.name ?? null,
+              tripsPerDay: null,
+              first: null,
+              last: null,
+              firstMin: null,
+              lastMin: null,
+              stops: line.stations.map((s) => ({ name: s.name, lat: s.lat, lon: s.lon })),
+            },
+            {
+              towards: line.stations[0]?.name ?? null,
+              tripsPerDay: null,
+              first: null,
+              last: null,
+              firstMin: null,
+              lastMin: null,
+              stops: [...line.stations].reverse().map((s) => ({ name: s.name, lat: s.lat, lon: s.lon })),
+            },
+          ]),
+        };
+      }
       const offline = () => {
         const directions = localRoute(routeName);
         if (directions.length === 0) return null;
@@ -1815,6 +2269,41 @@ export const Actions = {
         error: str(data.error),
         route: str(data.route),
         directions,
+      };
+    },
+  }),
+
+  metroLines: defineAction({
+    description: "Lists the three Hyderabad Metro lines with every station in order, coordinates and interchange lines, from the bundled offline network.",
+    request: z.object({}),
+    response: z.object({
+      lines: z.array(z.object({
+        id: z.string(),
+        name: z.string(),
+        color: z.string(),
+        stations: z.array(z.object({
+          name: z.string(),
+          lat: z.number(),
+          lon: z.number(),
+          interchangeLines: z.array(z.string()),
+        })),
+      })),
+    }),
+    async handler() {
+      return {
+        lines: METRO_LINES.map((line) => ({
+          id: line.id,
+          name: line.name,
+          color: line.color,
+          stations: line.stations.map((s) => ({
+            name: s.name,
+            lat: s.lat,
+            lon: s.lon,
+            interchangeLines: METRO_LINES
+              .filter((other) => other.id !== line.id && other.stations.some((o) => o.name === s.name))
+              .map((other) => other.id),
+          })),
+        })),
       };
     },
   }),

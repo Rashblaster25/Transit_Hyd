@@ -8,14 +8,14 @@ A phone-first web app for Hyderabad's TGSRTC city bus network. Enter where you a
 
 - **Transit loading screen** — the app opens on the Transit logo (green route lines with stop dots on black) for about a second, then fades into the planner; tap to skip it.
 - **Transit emblem icon** — the T emblem (green, yellow and red route lines with stop dots on black) is the home-screen, PWA and favicon icon, so it stays readable at small sizes where the full wordmark would not.
-- **Plan** — direct buses first, then sensible one/two-change journeys, with the exact boarding stop, alternative buses on the same stretch, stop-by-stop directions, and a road-traced route map.
-- **Nearby** — bus stops around your current location within a 0–3 km radius, with walking distance and the routes serving each stop. When two stops share a name (opposite sides of the road), a sub-label tells them apart the phone-call way — "opposite Indian Oil petrol pump", "beside Lakshmikala cinema" — scored by landmark category and distance from OpenStreetMap data under a two-pass gate (strict first; then, only where strict found nothing, a lower floor for bank/hospital/school and restated-name landmarks whose beside/opposite preposition separates the twins), with "Stop A / Stop B" as the fallback when no landmark is trustworthy. The same hint appears on the Plan boarding stop.
-- **Routes** — look up any route number to see every stop in each direction on a line diagram and map.
-- **Stop alerts** — start alerts for a journey (or after boarding a bus) and the app tracks your location, warns you one stop before yours, and tells you when to get down with sound, voice, and vibration. The live navigator is a compact card on a pitch-black screen to save OLED battery.
+- **Plan** — direct buses and metro-first multimodal journeys (walk/bus + metro + last-mile bus) ranked on honest total time: metro leads only when it genuinely wins, and a better direct bus still leads with the metro way shown for comparison. Exact boarding stop/station, alternative buses on the same stretch, step-by-step directions, and a route map (bus legs road-traced, metro legs in line colour).
+- **Nearby** — bus stops and metro stations (with line-colour dots) around your current location within a 0–3 km radius, with walking distance and the routes serving each stop. When two stops share a name (opposite sides of the road), a sub-label tells them apart the phone-call way — "opposite Indian Oil petrol pump", "beside Lakshmikala cinema" — scored by landmark category and distance from OpenStreetMap data under a two-pass gate (strict first; then, only where strict found nothing, a lower floor for bank/hospital/school and restated-name landmarks whose beside/opposite preposition separates the twins), with "Stop A / Stop B" as the fallback when no landmark is trustworthy. The same hint appears on the Plan boarding stop.
+- **Routes** — look up any bus route number to see every stop in each direction on a line diagram and map, plus the three Hyderabad Metro lines (Red Miyapur–LB Nagar, Blue Nagole–Raidurg, Green JBS Parade Ground–MG Bus Station; 57 stations, bundled offline) as line-colour diagrams with interchanges marked. Metro stations and lines are searchable in Plan, Nearby and Routes.
+- **Stop alerts** — start alerts for a journey (bus, metro, or mixed; or after boarding) and the app tracks your location leg by leg, warns you one stop/station before yours and at changes, and tells you when to get down with sound, voice, and vibration. Metro GPS dropouts keep the last known station, with a manual Next station tap. The live navigator is a compact card on a pitch-black screen to save OLED battery.
 - **Service-window heads-up** — no full timetable, just a notice near the edges of the service day when you plan a journey or view a route: "Service starts in 35 mins" before the first bus, "Service ends in 40 mins" before the last, and "Service has ended" with the resume time after it. Nothing is shown mid-day.
 - **Works through data outages** — a bundled copy of the official TGSRTC timetable answers planning, nearby stops, route lookup, and frequencies even when the live bus-data service is unreachable.
 
-Times are timetable-based, not live bus tracking. Ride times are estimates from route distance at typical city-bus speeds.
+Times are timetable-based, not live tracking. Bus ride times are estimates from route distance at typical city-bus speeds; metro times use station spacing and typical headways.
 
 ## Download and run it
 
@@ -119,6 +119,7 @@ See [DATA-ATTRIBUTION.md](DATA-ATTRIBUTION.md) for sources and attribution.
 │       ├── actions.ts      Journey-planning engine
 │       ├── local-gtfs.ts   Offline timetable queries
 │       ├── gtfs-data.ts    Bundled compact TGSRTC timetable
+│       ├── metro-data.ts   Bundled Hyderabad Metro network (3 lines, 57 stations)
 │       ├── landmark.ts     Duplicate-stop landmark hints + fallback chain
 │       ├── landmark-data.ts Bundled OpenStreetMap landmark hints
 │       └── runtime.ts      Browser-local saved places and recents
