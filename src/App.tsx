@@ -3410,6 +3410,11 @@ export function App() {
                     (o) => o.legs.some((l) => l.kind === "metro"),
                   );
                   const isWalk = best !== undefined && best.legs.every((l) => l.kind === "walk");
+                  // The lead option is the simplest, not always the
+                  // quickest on paper — say which, honestly.
+                  const bestIsQuickest = best !== undefined && planResult.options.every(
+                    (o) => (best.totalMin ?? 999) <= (o.totalMin ?? 999),
+                  );
                   return (
                     <p className="flex items-start gap-2.5 rounded-[18px] bg-[var(--teal-soft)] px-4 py-3.5 text-sm font-semibold leading-relaxed ring-1 ring-[var(--teal)]/40">
                       <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white">
@@ -3418,14 +3423,20 @@ export function App() {
                       {isWalk
                         ? "It's close enough to walk — the options below are there if you'd rather ride."
                         : bestHasMetro && hasDirect
-                          ? "Metro wins on time here — the direct bus is below it for comparison."
+                          ? bestIsQuickest
+                            ? "Metro wins on time here — the direct bus is below it for comparison."
+                            : "Metro first — fewer changes than the options below, even if one looks quicker on paper."
                           : bestHasMetro
-                            ? "The metro way is quickest here, shown first."
+                            ? bestIsQuickest
+                              ? "The metro way is quickest here, shown first."
+                              : "Simplest way first — fewer vehicle changes, even though another option looks quicker on paper."
                             : hasDirect
                               ? hasMetro
-                                ? "The direct bus wins here, so no changes — the metro way is below for comparison."
+                                ? bestIsQuickest
+                                  ? "The direct bus wins here, so no changes — the metro way is below for comparison."
+                                  : "Direct bus first — no changes, even though the metro way looks quicker on paper."
                                 : "Good news: there's a direct bus, so no changes. The simplest option is first."
-                              : `No direct bus for this trip — the quickest way needs ${best?.changes === 1 ? "1 change" : `${best?.changes ?? ""} changes`}, shown first.`}
+                              : `No direct bus for this trip — the simplest way needs ${best?.changes === 1 ? "1 change" : `${best?.changes ?? ""} changes`}, shown first.`}
                     </p>
                   );
                 })()}

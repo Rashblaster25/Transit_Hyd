@@ -532,12 +532,21 @@ function legBoardHint(
   return board && lat !== null && lon !== null ? boardHint(board, lat, lon) : null;
 }
 
-/* Ranking penalty per vehicle change, in minute-equivalents, on
- * top of honest total time: changing vehicles means a new stop
- * to find and a new wait, so it counts against a journey, but a
- * quicker multi-change option can still lead. */
-const VEHICLE_CHANGE_PENALTY_MIN = 10;
-const METRO_INTERCHANGE_PENALTY_MIN = 10;
+/* Ranking penalties, in minute-equivalents. Riders strongly prefer
+ * fewer vehicles: changing between bus and metro (or bus to bus)
+ * means a new stop to find, a new wait, a new fare — so it costs
+ * heavily against raw journey time. A metro interchange is the same
+ * system, same ticket, frequent trains, so it counts much less.
+ * This is what makes e.g. Vayupuri -> LB Nagar lead with
+ * 16A to Secunderabad, walk to Secunderabad West, Green line,
+ * change at MG Bus Station, Red line to LB Nagar (one mode change
+ * + one interchange) over Bus + Metro + Bus via Nagole (two mode
+ * changes), even when the three-vehicle option is faster on paper.
+ * A genuinely much faster multi-change option can still win: it
+ * just has to beat the simpler journey by more than the penalty
+ * difference, not by a minute or two. */
+const VEHICLE_CHANGE_PENALTY_MIN = 24;
+const METRO_INTERCHANGE_PENALTY_MIN = 5;
 
 function changePenaltyMin(legs: Leg[]): number {
   const vehicles = legs.filter((l) => l.kind !== "walk");
@@ -555,7 +564,7 @@ function changePenaltyMin(legs: Leg[]): number {
 
 /** One ranking score for every journey kind, so bus-only, metro and
  *  mixed options compete on the same terms: honest total time, the
- *  change penalty above, a mild dislike of walking, and a small
+ *  change penalties above, a mild dislike of walking, and a small
  *  simplicity credit for a direct bus. */
 function journeyScore(option: JourneyOption): number {
   const isDirectBus = option.changes === 0 && option.legs.some((l) => l.kind === "bus");
@@ -1060,9 +1069,11 @@ interface AccessPlan {
 }
 
 /** Longest walk allowed between a bus stop and the metro station it
- *  feeds (or the reverse). The walk time is counted in the total,
+ *  feeds (or the reverse). Riders happily walk this far for the
+ *  right station — e.g. Secunderabad bus stop to Secunderabad West
+ *  station is ~700 m — and the walk time is counted in the total,
  *  so allowing it never makes a journey look faster than it is. */
-const STATION_WALK_TRANSFER_MAX_M = 500;
+const STATION_WALK_TRANSFER_MAX_M = 850;
 
 /** Best direct-bus ride between two places as an access/egress leg
  *  group ("flag down any of these" over the same board/alight).
@@ -1295,8 +1306,10 @@ function metroOptions(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
     .map((c) => c.option);
 }
 
-/** Rank bus and metro options together on honest total time plus
- *  the vehicle-change penalty. The best of each kind is kept for
+/** Rank bus and metro options together: honest total time plus the
+ *  heavy vehicle-change penalty (metro interchange counts less),
+ *  so the simplest journey leads unless another is faster by more
+ *  than the penalty difference. The best of each kind is kept for
  *  comparison when it is competitive. */
 function mergeMetroOptions(
   busOptions: JourneyOption[],
