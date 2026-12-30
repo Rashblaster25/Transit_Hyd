@@ -5,7 +5,7 @@ import { MapViewer } from "./components/MapViewer";
 import {
   ArrowRight, Bell, BellRing, Bus, Check, ChevronDown, Clock,
   Footprints, LocateFixed, MapPin, MoonStar, Navigation, Repeat, Route as RouteIcon,
-  Search, Star, Sunrise, TrainFront, Trash2, Vibrate, X,
+  Search, Star, Sunrise, TrainFront, Trash2, Volume2, X,
 } from "lucide-react";
 import type { ActionMap as Actions } from "./standalone/actions";
 import { api, type ApiResponse } from "./api";
@@ -326,8 +326,9 @@ function WalkPill({ label, transfer }: { label: string; transfer?: boolean }) {
    tap never kills later alerts. Walk legs are first-class and can
    never show riding telemetry. Alerts land as a big in-app banner,
    chime, spoken announcement, vibration where the platform has it
-   (iOS Safari does not — Ring + banner are the pocket channel
-   there, and the card says so), and a browser notification where
+   (iOS Safari does not — Ring/Voice + banner are the pocket channel
+   there; the card notes it briefly, then the note dismisses
+   itself), and a browser notification where
    allowed. A wake lock keeps the screen on while riding; the ride
    persists so a reload mid-ride resumes tracking. */
 
@@ -412,25 +413,27 @@ function fmtDistance(m: number | null): string {
   return `${(m / 1000).toFixed(1)} km`;
 }
 
-/* Ring = sound + spoken announcements, Alert = vibration. As in the
-   design, Ring starts on (bright green) and Alert starts off (dark
-   green); the colour always shows the toggle's actual state. On
-   iPhone Safari there is no vibration API at all, so Alert is
-   honestly shown as "No buzz" and Ring is the pocket channel. */
-function loadAlertPrefs(): { ring: boolean; alert: boolean } {
+/* Ring and Voice are independent toggles: Ring only rings, Voice
+   only speaks, both together speak first and then ring. Both start
+   on (bright green); the colour always shows the toggle's actual
+   state. Vibration, where the platform has it (iPhone Safari does
+   not), rides along with whichever of Ring/Voice is on — there is
+   no separate buzz toggle to explain. */
+interface AlertPrefs { ring: boolean; voice: boolean }
+
+function loadAlertPrefs(): AlertPrefs {
   try {
     const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as {
-        ring?: boolean; alert?: boolean; sound?: boolean;
+        ring?: boolean; voice?: boolean; sound?: boolean;
       };
-      return {
-        ring: parsed.ring ?? parsed.sound ?? true,
-        alert: parsed.alert ?? false,
-      };
+      const ring = parsed.ring ?? parsed.sound ?? true;
+      /* Older prefs bundled voice into Ring, so Voice inherits it. */
+      return { ring, voice: parsed.voice ?? ring };
     }
   } catch { /* storage unavailable; defaults below */ }
-  return { ring: true, alert: false };
+  return { ring: true, voice: true };
 }
 
 function loadSavedRide(): SavedRide | null {
@@ -494,15 +497,41 @@ function playAlertChime(level: AlertLevel) {
   } catch { /* sound is best-effort; banner still fires */ }
 }
 
-function speakAlert(text: string) {
+/* How names should be *said*, which is not always how they are
+   written: the voice spelled HITEC City out letter by letter.
+   Word-like acronyms get their spoken form, well-known initials get
+   their full name, and every remaining all-caps token (LB, ECIL,
+   KPHB, JNTU…) is spaced so it is read as letters — which is how
+   those are actually said. Display text is untouched. */
+function speakable(text: string): string {
+  return text
+    .replace(/\bHITEC City\b/gi, "High-tech City")
+    .replace(/\bHITEC\b/gi, "High-tech")
+    .replace(/\bMGBS\b/g, "Mahatma Gandhi Bus Station")
+    .replace(/\bMG Bus Station\b/g, "Mahatma Gandhi Bus Station")
+    .replace(/\bJBS Parade Ground\b/g, "Jubilee Bus Station Parade Ground")
+    .replace(/\bJBS\b/g, "Jubilee Bus Station")
+    .replace(/\b[A-Z]{2,}\b/g, (token) => token.split("").join(" "));
+}
+
+function speakAlert(text: string, onDone?: () => void) {
+  let done = false;
+  const finish = () => { if (!done) { done = true; onDone?.(); } };
   try {
-    if (!("speechSynthesis" in window)) return;
+    if (!("speechSynthesis" in window)) { finish(); return; }
     window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
+    const utterance = new SpeechSynthesisUtterance(speakable(text));
     utterance.lang = "en-IN";
     utterance.rate = 1.02;
+    utterance.onend = finish;
+    utterance.onerror = finish;
     window.speechSynthesis.speak(utterance);
-  } catch { /* voice is best-effort */ }
+    /* Some browsers never fire onend; don't let the ring wait forever. */
+    if (onDone) {
+      const words = text.split(/\s+/).length;
+      window.setTimeout(finish, Math.min(12_000, 1500 + words * 550));
+    }
+  } catch { finish(); /* voice is best-effort */ }
 }
 
 function vibrateAlert(level: AlertLevel) {
@@ -555,15 +584,15 @@ function RideAlertsPanel({
     accuracy: null, speed: null, etaMin: null, updatedAt: null, note: null,
   });
   const [banner, setBanner] = useState<
-    { level: AlertLevel; title: string; body: string } | null
+    { level: AlertLevel; title: string; body: string; voice: string } | null
   >(null);
   const [finished, setFinished] = useState(false);
-  const [prefs, setPrefs] = useState(() => {
-    const loaded = loadAlertPrefs();
-    return canVibrate ? loaded : { ...loaded, alert: false };
-  });
+  const [prefs, setPrefs] = useState<AlertPrefs>(loadAlertPrefs);
   const [autoNote, setAutoNote] = useState<string | null>(null);
   const [testNote, setTestNote] = useState<string | null>(null);
+  /* The can't-buzz note is read once and then it's just lit pixels
+     making the card taller — show it briefly, then it goes. */
+  const [showBuzzNote, setShowBuzzNote] = useState(!canVibrate);
   const [now, setNow] = useState(Date.now());
 
   const prefsRef = useRef(prefs);
@@ -624,12 +653,12 @@ function RideAlertsPanel({
           : nextStopIsYours
             ? `Get ready. The next ${isMetroLeg ? "station" : "stop"}, ${forLeg.alight}, is yours.${changeVoice}`
             : `Get ready. Your ${isMetroLeg ? "station" : "stop"}, ${forLeg.alight}, is coming up.${changeVoice}`;
-    setBanner({ level, title, body });
-    if (prefsRef.current.ring) {
-      playAlertChime(level);
-      speakAlert(voice);
-    }
-    if (prefsRef.current.alert) vibrateAlert(level);
+    setBanner({ level, title, body, voice });
+    const { ring, voice: voiceOn } = prefsRef.current;
+    if (voiceOn && ring) speakAlert(voice, () => playAlertChime(level));
+    else if (voiceOn) speakAlert(voice);
+    else if (ring) playAlertChime(level);
+    if (ring || voiceOn) vibrateAlert(level);
     notifyAlert(title, body);
   }
 
@@ -647,7 +676,7 @@ function RideAlertsPanel({
         );
       } else if (event.type === "auto-advanced") {
         setBanner(null);
-        if (prefsRef.current.ring && event.pastName) {
+        if (prefsRef.current.voice && event.pastName) {
           const next = ride.legs[event.legIndex];
           speakAlert(
             `Auto-advanced past ${event.pastName}.` +
@@ -658,7 +687,7 @@ function RideAlertsPanel({
         }
       } else if (event.type === "walk-arrived") {
         const next = ride.legs[event.legIndex];
-        if (prefsRef.current.ring && next && next.kind !== "walk") {
+        if (prefsRef.current.voice && next && next.kind !== "walk") {
           speakAlert(next.kind === "metro"
               ? `You're at ${next.board ?? "the station"}. Board the ${metroLineName(next.metroLine)} metro${next.towards ? ` towards ${next.towards}` : ""}. I'll alert you before ${next.alight}.`
               : `You're at ${next.board ?? "the stop"}. Wait for the ${next.bus}${next.towards ? ` towards ${next.towards}` : ""}. I'll alert you before ${next.alight}.`);
@@ -773,12 +802,26 @@ function RideAlertsPanel({
         repeats += 1;
         if (repeats > 3) { window.clearInterval(interval); return; }
         if (prefsRef.current.ring) playAlertChime("getdown");
-        if (prefsRef.current.alert) vibrateAlert("getdown");
+        else if (prefsRef.current.voice) speakAlert(banner.voice);
+        if (prefsRef.current.ring || prefsRef.current.voice) vibrateAlert("getdown");
       }, 5000);
       return () => window.clearInterval(interval);
     }
     return undefined;
   }, [banner]);
+
+  /* Transient notes dismiss themselves; the card shrinks back. */
+  useEffect(() => {
+    if (!showBuzzNote) return;
+    const t = window.setTimeout(() => setShowBuzzNote(false), 6000);
+    return () => window.clearTimeout(t);
+  }, [showBuzzNote]);
+
+  useEffect(() => {
+    if (!testNote) return;
+    const t = window.setTimeout(() => setTestNote(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [testNote]);
 
   /* Elapsed-time fallback tick: during a GPS blackout the tracker
      estimates progress from time so the card nudges forward. */
@@ -795,48 +838,49 @@ function RideAlertsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [finished]);
 
-  function savePrefs(next: { ring: boolean; alert: boolean }) {
+  function savePrefs(next: AlertPrefs) {
     setPrefs(next);
     try { window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
   }
 
-  /* Ring toggle: sound + voice. Turning it on rings once so it's
-     obvious the sound works; turning it off silences speech too. */
+  /* Ring toggle: the ring sound only. Turning it on rings once so
+     it's obvious the sound works. */
   function toggleRing() {
     const next = { ...prefs, ring: !prefs.ring };
     savePrefs(next);
     if (next.ring) {
       unlockAlertAudio();
       playAlertChime("ready");
+    }
+  }
+
+  /* Voice toggle: spoken announcements only. Turning it on says
+     where you'll get down, so the pronunciation is checked now. */
+  function toggleVoice() {
+    const next = { ...prefs, voice: !prefs.voice };
+    savePrefs(next);
+    if (next.voice) {
+      speakAlert(`Voice on. I'll alert you before ${leg.alight}.`);
     } else {
       try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
     }
   }
 
-  /* Alert toggle: vibration where the platform has it. On iPhone
-     Safari there is none — say so instead of pretending. */
-  function toggleAlert() {
-    if (!canVibrate) {
-      setTestNote("iPhone Safari can't buzz — Ring sound + voice and this banner are your pocket alert. Keep the silent switch off and test the ring before you board.");
+  /* One-tap test before boarding: hear exactly what the stop alert
+     will do with the current Ring/Voice combination, so a silent
+     switch is discovered now, not at the interchange. */
+  function testAlert() {
+    unlockAlertAudio();
+    const sample = `Get down now at ${leg.alight}.`;
+    if (prefs.voice && prefs.ring) speakAlert(sample, () => playAlertChime("getdown"));
+    else if (prefs.voice) speakAlert(sample);
+    else if (prefs.ring) playAlertChime("getdown");
+    else {
+      speakAlert(sample, () => playAlertChime("getdown"));
+      setTestNote("Ring and Voice are both off — turn one on so your stop can reach you.");
       return;
     }
-    const next = { ...prefs, alert: !prefs.alert };
-    savePrefs(next);
-    if (next.alert) {
-      try { navigator.vibrate?.(140); } catch { /* vibration is best-effort */ }
-    }
-  }
-
-  /* One-tap test before boarding: hear exactly what the stop alert
-     sounds like, so a silent switch is discovered now, not at the
-     interchange. */
-  function testRing() {
-    unlockAlertAudio();
-    playAlertChime("getdown");
-    speakAlert("Ring test. This is how your stop alert will sound. Keep the silent switch off.");
-    setTestNote(prefs.ring
-      ? "Heard that? That's your pocket alert — sound, voice and this banner."
-      : "Heard that? Ring is off right now — turn it on so your stop can reach you.");
+    setTestNote("Heard that? That's your pocket alert.");
   }
 
   function markOnBus() {
@@ -1115,7 +1159,7 @@ function RideAlertsPanel({
           </div>
         </div>
 
-        {/* Pace/GPS and Boarded/Deboarded on the left; Ring and Alert
+        {/* Pace/GPS and Boarded/Deboarded on the left; Ring and Voice
             stacked below each other on the right, as designed. Both
             are toggles: bright green is on, dark green is off. A walk
             leg shows walk time/distance here — never riding speed. */}
@@ -1198,7 +1242,7 @@ function RideAlertsPanel({
             <button
               type="button"
               aria-pressed={prefs.ring}
-              aria-label={`Ring — alert sound and voice ${prefs.ring ? "on" : "off"}, tap to turn ${prefs.ring ? "off" : "on"}`}
+              aria-label={`Ring — ring sound ${prefs.ring ? "on" : "off"}, tap to turn ${prefs.ring ? "off" : "on"}`}
               onClick={toggleRing}
               className={`font-display flex items-center justify-center gap-1.5 rounded-[10px] min-h-14 px-3 py-3 text-base font-extrabold text-white transition-all active:scale-95 ${
                 prefs.ring
@@ -1210,36 +1254,39 @@ function RideAlertsPanel({
             </button>
             <button
               type="button"
-              aria-pressed={canVibrate ? prefs.alert : undefined}
-              aria-label={canVibrate
-                ? `Alert — vibration ${prefs.alert ? "on" : "off"}, tap to turn ${prefs.alert ? "off" : "on"}`
-                : "Alert — vibration is not available on iPhone Safari, tap for what to use instead"}
-              onClick={toggleAlert}
+              aria-pressed={prefs.voice}
+              aria-label={`Voice — spoken announcements ${prefs.voice ? "on" : "off"}, tap to turn ${prefs.voice ? "off" : "on"}`}
+              onClick={toggleVoice}
               className={`font-display flex items-center justify-center gap-1.5 rounded-[10px] min-h-14 px-3 py-3 text-base font-extrabold text-white transition-all active:scale-95 ${
-                canVibrate && prefs.alert
+                prefs.voice
                   ? "bg-[var(--accent)]"
                   : "bg-[#06382a] ring-1 ring-[var(--teal)]/60"
-              } ${canVibrate ? "" : "opacity-70"}`}
+              }`}
             >
-              <Vibrate size={15} aria-hidden /> {canVibrate ? "Alert" : "No buzz"}
+              <Volume2 size={15} aria-hidden /> Voice
             </button>
           </div>
         </div>
         {!riding && (
           <button
             type="button"
-            aria-label="Test ring before you board"
-            onClick={testRing}
+            aria-label="Test alert before you board"
+            onClick={testAlert}
             className="font-display mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-[10px] min-h-12 px-3 py-2.5 text-[15px] font-extrabold text-white ring-1 ring-white/35 transition-transform active:scale-95"
           >
-            <BellRing size={15} aria-hidden /> Test ring before you board
+            <BellRing size={15} aria-hidden /> Test alert before you board
           </button>
         )}
-        {!canVibrate && (
-          <p className="mt-2 text-[12px] leading-snug text-white/60">
-            iPhone Safari can't buzz — Ring sound + voice and the banner are your
-            pocket alert. Keep the silent switch off.
-          </p>
+        {showBuzzNote && (
+          <button
+            type="button"
+            aria-label="Dismiss note: iPhone Safari can't buzz, keep the silent switch off"
+            onClick={() => setShowBuzzNote(false)}
+            className="mt-2 block w-full text-left text-[12px] leading-snug text-white/60"
+          >
+            iPhone Safari can't buzz — Ring, Voice and the banner are your
+            pocket alert. Keep the silent switch off. <span className="text-white/40">Tap to dismiss.</span>
+          </button>
         )}
         {testNote && (
           <p className="mt-2 text-[12px] font-semibold leading-snug text-[var(--teal)]">{testNote}</p>
@@ -2490,8 +2537,8 @@ function OptionCard({
                   {dn(busLegs[busLegs.length - 1]?.alight)}
                   {busLegs.length > 1 ? " and at your change" : ""} —{" "}
                   {supportsVibration(navigator)
-                    ? "sound, voice and vibration, so you can pocket the phone."
-                    : "sound and voice, so you can pocket the phone. iPhone Safari can't buzz — keep the silent switch off."}
+                    ? "a ring, a voice, or both — plus vibration, so you can pocket the phone."
+                    : "a ring, a voice, or both, so you can pocket the phone. iPhone Safari can't buzz — keep the silent switch off."}
                 </span>
               </span>
             </button>
@@ -2857,8 +2904,8 @@ function MetroLinesSection({
                 <span className="mt-0.5 block text-sm leading-snug text-white/85">
                   Already on this metro? Alerts one station before yours —{" "}
                   {supportsVibration(navigator)
-                    ? "sound, voice and vibration, on a pitch-black screen."
-                    : "sound and voice on a pitch-black screen. iPhone Safari can't buzz — keep the silent switch off."}
+                    ? "a ring, a voice, or both — plus vibration, on a pitch-black screen."
+                    : "a ring, a voice, or both, on a pitch-black screen. iPhone Safari can't buzz — keep the silent switch off."}
                 </span>
               </span>
             </button>
@@ -4355,8 +4402,8 @@ export function App() {
                           Already on this bus? Live location alerts one stop
                           before yours —{" "}
                           {supportsVibration(navigator)
-                            ? "sound, voice and vibration, on a pitch-black screen to save battery."
-                            : "sound and voice on a pitch-black screen to save battery. iPhone Safari can't buzz — keep the silent switch off."}
+                            ? "a ring, a voice, or both — plus vibration, on a pitch-black screen to save battery."
+                            : "a ring, a voice, or both, on a pitch-black screen to save battery. iPhone Safari can't buzz — keep the silent switch off."}
                         </span>
                       </span>
                     </button>
