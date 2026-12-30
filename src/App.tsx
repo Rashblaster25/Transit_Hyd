@@ -391,6 +391,7 @@ interface RideStatus {
 
 const RIDE_STORAGE_KEY = "hbn-ride-alerts-v1";
 const PREFS_STORAGE_KEY = "hbn-ride-alert-prefs-v1";
+const BUZZ_NOTE_SEEN_KEY = "hbn-buzz-note-seen-v1";
 
 function toTrackLeg(leg: RideLeg): TrackLeg {
   return {
@@ -634,11 +635,18 @@ const SPOKEN_NAMES: [RegExp, string][] = [
   [/\bNacharam\b/gi, "Naachaaram"],
   [/\bMallapur\b/gi, "Mallaa-poor"],
   [/\bKoti\b/gi, "Kotee"],
+  [/\bIbrahimpatnam\b/gi, "Ibraaheem-putnum"],
+  [/\bIbrahim\b/gi, "Ibraaheem"],
   [/\bPuranapool\b/gi, "Puraanaapool"],
 ];
 
 function speakable(text: string): string {
-  let out = text;
+  /* Route lists joined with a slash ("16A/250X") are alternatives,
+     not a fraction: say "or", and space the letter suffix so the
+     voice reads "16 A or 250 X", never "slash". */
+  let out = text
+    .replace(/\b(\d+)([A-Za-z]{1,3})\b/g, "$1 $2")
+    .replace(/\s*\/\s*/g, " or ");
   for (const [pattern, spoken] of SPOKEN_NAMES) {
     out = out.replace(pattern, spoken);
   }
@@ -677,14 +685,41 @@ function speakAlert(text: string, onDone?: () => void) {
     utterance.rate = 1.02;
     utterance.onend = finish;
     utterance.onerror = finish;
-    window.speechSynthesis.speak(utterance);
-    /* Some browsers never fire onend; don't let the ring wait forever. */
-    if (onDone) {
-      const words = text.split(/\s+/).length;
-      window.setTimeout(finish, Math.min(12_000, 1500 + words * 550));
+    /* Prefer a real Indian-English voice when the device has one;
+       lang alone often still picks the default US voice, which is
+       what mangles the respellings above. Voices load async on
+       some browsers: if none are loaded yet, wait briefly for
+       voiceschanged (600 ms cap) before speaking, so the first
+       alert of the ride gets the Indian voice too. */
+    const pickVoice = () => {
+      const voices = window.speechSynthesis.getVoices();
+      return voices.find((v) => v.lang.toLowerCase().replace("_", "-") === "en-in")
+        ?? voices.find((v) => v.lang.toLowerCase().startsWith("en-in"))
+        ?? voices.find((v) => /india/i.test(v.name))
+        ?? null;
+    };
+    let spoken = false;
+    const speakNow = () => {
+      if (spoken) return;
+      spoken = true;
+      const voice = pickVoice();
+      if (voice) utterance.voice = voice;
+      window.speechSynthesis.speak(utterance);
+      /* Some browsers never fire onend; don't let the ring wait forever. */
+      if (onDone) {
+        const words = text.split(/\s+/).length;
+        window.setTimeout(finish, Math.min(12_000, 1500 + words * 550));
+      }
+    };
+    if (window.speechSynthesis.getVoices().length > 0) {
+      speakNow();
+    } else {
+      window.speechSynthesis.onvoiceschanged = speakNow;
+      window.setTimeout(speakNow, 600);
     }
   } catch { finish(); /* voice is best-effort */ }
 }
+
 
 function vibrateAlert(level: AlertLevel) {
   try {
@@ -744,7 +779,11 @@ function RideAlertsPanel({
   const [testNote, setTestNote] = useState<string | null>(null);
   /* The can't-buzz note is read once and then it's just lit pixels
      making the card taller — show it briefly, then it goes. */
-  const [showBuzzNote, setShowBuzzNote] = useState(!canVibrate);
+  const [showBuzzNote, setShowBuzzNote] = useState(() => {
+    if (canVibrate) return false;
+    try { return !window.localStorage.getItem(BUZZ_NOTE_SEEN_KEY); }
+    catch { return true; }
+  });
   const [now, setNow] = useState(Date.now());
 
   const prefsRef = useRef(prefs);
@@ -953,8 +992,10 @@ function RideAlertsPanel({
       const interval = window.setInterval(() => {
         repeats += 1;
         if (repeats > 3) { window.clearInterval(interval); return; }
-        if (prefsRef.current.ring) playAlertChime("getdown");
-        else if (prefsRef.current.voice) speakAlert(banner.voice);
+        if (prefsRef.current.voice && prefsRef.current.ring) {
+          speakAlert(banner.voice, () => playAlertChime("getdown"));
+        } else if (prefsRef.current.voice) speakAlert(banner.voice);
+        else if (prefsRef.current.ring) playAlertChime("getdown");
         if (prefsRef.current.ring || prefsRef.current.voice) vibrateAlert("getdown");
       }, 5000);
       return () => window.clearInterval(interval);
@@ -965,9 +1006,23 @@ function RideAlertsPanel({
   /* Transient notes dismiss themselves; the card shrinks back. */
   useEffect(() => {
     if (!showBuzzNote) return;
+    /* Read once, ever: persist that it was seen so later rides
+       never pay the lit pixels (or the taller card) again. */
+    try { window.localStorage.setItem(BUZZ_NOTE_SEEN_KEY, "1"); } catch { /* ignore */ }
     const t = window.setTimeout(() => setShowBuzzNote(false), 6000);
     return () => window.clearTimeout(t);
   }, [showBuzzNote]);
+
+  /* The green auto-advanced note is a cue, not a status line: it
+     dismisses itself like the other transient notes. */
+  useEffect(() => {
+    if (!autoNote) return;
+    const t = window.setTimeout(() => {
+      setAutoNote(null);
+      trackerRef.current.autoNote = null;
+    }, 6000);
+    return () => window.clearTimeout(t);
+  }, [autoNote]);
 
   useEffect(() => {
     if (!testNote) return;
@@ -1028,8 +1083,9 @@ function RideAlertsPanel({
     else if (prefs.voice) speakAlert(sample);
     else if (prefs.ring) playAlertChime("getdown");
     else {
-      speakAlert(sample, () => playAlertChime("getdown"));
-      setTestNote("Ring and Voice are both off — turn one on so your stop can reach you.");
+      /* Honest test: with both off the real alert is silent, so
+         the test is silent too — it must not fake a working alert. */
+      setTestNote("Ring and Voice are both off — your stop alert would be silent. Turn one on, then test again.");
       return;
     }
     setTestNote("Heard that? That's your pocket alert.");
@@ -2690,7 +2746,7 @@ function OptionCard({
                   {busLegs.length > 1 ? " and at your change" : ""} —{" "}
                   {supportsVibration(navigator)
                     ? "a ring, a voice, or both — plus vibration, so you can pocket the phone."
-                    : "a ring, a voice, or both, so you can pocket the phone. iPhone Safari can't buzz — keep the silent switch off."}
+                    : "a ring, a voice, or both, so you can pocket the phone."}
                 </span>
               </span>
             </button>
@@ -3057,7 +3113,7 @@ function MetroLinesSection({
                   Already on this metro? Alerts one station before yours —{" "}
                   {supportsVibration(navigator)
                     ? "a ring, a voice, or both — plus vibration, on a pitch-black screen."
-                    : "a ring, a voice, or both, on a pitch-black screen. iPhone Safari can't buzz — keep the silent switch off."}
+                    : "a ring, a voice, or both, on a pitch-black screen."}
                 </span>
               </span>
             </button>
@@ -3302,7 +3358,12 @@ export function App() {
     const t = toEp ?? resolveEndpoint(toText, to);
     if (!f) { setFormError("Enter where you are — a stop, area or landmark."); return; }
     if (!t) { setFormError("Enter where you want to go."); return; }
-    if (f.query.toLowerCase() === t.query.toLowerCase()) {
+    const samePlace =
+      f.query.toLowerCase() === t.query.toLowerCase() ||
+      f.label.toLowerCase() === t.label.toLowerCase() ||
+      (f.lat !== null && f.lon !== null && t.lat !== null && t.lon !== null &&
+        Math.hypot((f.lat - t.lat) * 111_320, (f.lon - t.lon) * 105_000) < 200);
+    if (samePlace) {
       setFormError("Start and destination look the same — pick two different places.");
       return;
     }
@@ -3395,7 +3456,7 @@ export function App() {
     clearSavedRide();
     setRideInitial(null);
     setRide(nextRide);
-    if (loadAlertPrefs().ring) speakAlert(confirmText);
+    if (loadAlertPrefs().voice) speakAlert(confirmText);
     window.setTimeout(() => {
       document.getElementById("ride-alerts")
         ?.scrollIntoView({ block: "start", behavior: "smooth" });
@@ -4555,7 +4616,7 @@ export function App() {
                           before yours —{" "}
                           {supportsVibration(navigator)
                             ? "a ring, a voice, or both — plus vibration, on a pitch-black screen to save battery."
-                            : "a ring, a voice, or both, on a pitch-black screen to save battery. iPhone Safari can't buzz — keep the silent switch off."}
+                            : "a ring, a voice, or both, on a pitch-black screen to save battery."}
                         </span>
                       </span>
                     </button>

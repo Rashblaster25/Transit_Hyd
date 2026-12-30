@@ -1,6 +1,6 @@
-# Hyderabad Bus Navigator
+# Transit
 
-A phone-first web app for Hyderabad's TGSRTC city bus network. Enter where you are and where you want to go; it tells you which bus to take, which stop to wait at, where to change, and where to get down.
+A phone-first web app for Hyderabad's TGSRTC city buses and Hyderabad Metro. Enter where you are and where you want to go; it tells you which bus or metro to take, which stop or station to wait at, where to change, and where to get down.
 
 <img src="src/assets/emblem.png" alt="Transit emblem — a T made of green, yellow and red route lines with stop dots, on black" width="160">
 
@@ -11,7 +11,7 @@ A phone-first web app for Hyderabad's TGSRTC city bus network. Enter where you a
 - **Plan** — direct buses and multimodal journeys (walk/bus + metro + last-mile bus) ranked simplest-first: vehicle changes carry a heavy penalty (a metro interchange much less), so the route with fewer changes leads unless another is faster by more than the penalty, with honest totals shown either way. Every walk leg is surfaced explicitly as its own pill — "~12 min walk · 878 m to Secunderabad West" (road-factored: the 703 m straight line is ~878 m on foot) — in the journey card, the step-by-step directions and the station strip, never hidden inside a change pill. Exact boarding stop/station, alternative buses on the same stretch, and a route map (bus legs road-traced, metro legs following the actual track alignment between stations, in line colour).
 - **Nearby** — bus stops and metro stations (with line-colour dots) around your current location within a 0–3 km radius, with walking distance and the routes serving each stop. When two stops share a name (opposite sides of the road), a sub-label tells them apart the phone-call way — "opposite Indian Oil petrol pump", "beside Lakshmikala cinema" — scored by landmark category and distance from OpenStreetMap data under a two-pass gate (strict first; then, only where strict found nothing, a lower floor for bank/hospital/school and restated-name landmarks whose beside/opposite preposition separates the twins), with "Stop A / Stop B" as the fallback when no landmark is trustworthy. The same hint appears on the Plan boarding stop.
 - **Routes** — look up any bus route number to see every stop in each direction on a line diagram and map, plus the three Hyderabad Metro lines (Red Miyapur–LB Nagar, Blue Nagole–Raidurg, Green JBS Parade Ground–MG Bus Station; 57 stations, bundled offline) as line-colour diagrams with interchanges marked. Metro stations and lines are searchable in Plan, Nearby and Routes.
-- **Stop alerts** — start alerts for a journey (bus, metro, walk, or mixed; or after boarding) and the app tracks your location leg by leg with progress-based, monotonic stop advancement: a GPS dropout across your stop fast-forwards the card (inferred ready/get-down/passed) instead of freezing it, an elapsed-time fallback nudges short hops through a blackout, and legs auto-advance past an interchange on movement evidence — the Deboarded tap is an override, so a missed tap never kills later alerts. Walk legs never show riding telemetry, and the ETA is EMA-smoothed with hysteresis so it cannot swing wildly. Alerts land with sound and voice (plus vibration where the platform has it — iPhone Safari does not, so the card says "No buzz" and offers a one-tap Test ring before boarding). The live navigator is a compact card on a pitch-black screen to save OLED battery. Synthetic messy-trip traces: `bun scripts/simulate-ride-tracking.ts`.
+- **Stop alerts** — start alerts for a journey (bus, metro, walk, or mixed; or after boarding) and the app tracks your location leg by leg with progress-based, monotonic stop advancement: a GPS dropout across your stop fast-forwards the card (inferred ready/get-down/passed) instead of freezing it, an elapsed-time fallback nudges short hops through a blackout, and legs auto-advance past an interchange on movement evidence — the Deboarded tap is an override, so a missed tap never kills later alerts. Walk legs never show riding telemetry, and the ETA is EMA-smoothed with hysteresis so it cannot swing wildly. Alerts land with independent Ring and Voice toggles — ring only, voice only, or both (voice first, then ring) — plus vibration where the platform has it, and a one-tap Test alert before boarding that honestly mirrors the toggles. The live navigator is a compact card on a pitch-black screen to save OLED battery. Synthetic messy-trip traces: `bun scripts/simulate-ride-tracking.ts`.
 - **Service-window heads-up** — no full timetable, just a notice near the edges of the service day when you plan a journey or view a route: "Service starts in 35 mins" before the first bus, "Service ends in 40 mins" before the last, and "Service has ended" with the resume time after it. Nothing is shown mid-day.
 - **Works through data outages** — a bundled copy of the official TGSRTC timetable answers planning, nearby stops, route lookup, and frequencies even when the live bus-data service is unreachable.
 
@@ -26,7 +26,7 @@ You need [Node.js](https://nodejs.org/) 20.19 or newer (22 LTS recommended), whi
 1. Open this repository on GitHub.
 2. Click the green **Code** button, then **Download ZIP**.
 3. Unzip the downloaded file.
-4. Open a terminal inside the unzipped `hyderabad-bus-navigator` folder.
+4. Open a terminal inside the unzipped `Transit_Hyd` folder.
 5. Install dependencies and start the app:
 
    ```bash
@@ -39,8 +39,8 @@ You need [Node.js](https://nodejs.org/) 20.19 or newer (22 LTS recommended), whi
 ### Option B — Clone with Git
 
 ```bash
-git clone https://github.com/Rashblaster25/hyderabad-bus-navigator.git
-cd hyderabad-bus-navigator
+git clone https://github.com/Rashblaster25/Transit_Hyd.git
+cd Transit_Hyd
 npm ci
 npm run dev
 ```
@@ -71,7 +71,7 @@ This repository includes a manual GitHub Pages workflow.
 1. On GitHub, open **Settings → Pages**.
 2. Under **Build and deployment → Source**, choose **GitHub Actions**.
 3. Open the **Actions** tab, select **Deploy to GitHub Pages**, and click **Run workflow**.
-4. When it finishes, open the Pages URL shown by the workflow — normally `https://Rashblaster25.github.io/hyderabad-bus-navigator/`.
+4. When it finishes, open the Pages URL shown by the workflow — normally `https://Rashblaster25.github.io/Transit_Hyd/`.
 5. Open that URL on your phone and add it to the home screen:
    - **iPhone (Safari):** tap **Share → Add to Home Screen → Add**.
    - **Android (Chrome):** tap the **⋮** menu → **Install app** (or **Add to Home screen**), then confirm.
@@ -91,7 +91,7 @@ Vite prints both a local URL and a network URL. Open the network URL on the phon
 1. Plan a journey and tap **Notify me when to get down**, or open a route, tap your stop, and choose the notify option after boarding.
 2. Allow location access when the browser asks.
 3. Keep the app open while riding. A web app cannot track your location after it is closed.
-4. **Ring** controls sound and spoken announcements. **Alert** controls vibration where available; on iPhone Safari there is no vibration API, so it reads **No buzz** — use **Test ring before you board** and keep the silent switch off.
+4. **Ring** and **Voice** are independent toggles: ring only, voice only, or both together (voice first, then ring). Vibration rides along where the platform has it (iPhone Safari does not). Use **Test alert before you board** to hear exactly what your stop alert will do, and keep the silent switch off.
 5. Tap **Deboarded** when you get down.
 
 If the page reloads mid-ride, the active ride is restored from local storage and tracking resumes.

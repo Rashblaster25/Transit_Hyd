@@ -1,4 +1,4 @@
-// Hyderabad Bus Navigator standalone engine.
+// Transit standalone engine.
 //
 // Bus data comes live from the reclaim.city transit API, which serves the
 // official TGSRTC (Hyderabad city) open-data GTFS timetable: 1,031 routes,
@@ -1170,7 +1170,16 @@ function directOption(group: DirectRoute[], departMin: number): JourneyOption {
           ? r.nextAt
           : null,
       stops: r.stops, rideMin: r.rideMin,
-      serviceFirstMin: r.serviceFirstMin, serviceLastMin: r.serviceLastMin,
+      // Per-route union: several patterns of one route number can
+      // serve this stretch with different windows; the route's
+      // window is the union across its patterns in the group, not
+      // just the displayed pattern's.
+      serviceFirstMin: usable.filter((u) => u.route === r.route).reduce<number | null>(
+        (acc, u) => (u.serviceFirstMin !== null && (acc === null || u.serviceFirstMin < acc)
+          ? u.serviceFirstMin : acc), null),
+      serviceLastMin: usable.filter((u) => u.route === r.route).reduce<number | null>(
+        (acc, u) => (u.serviceLastMin !== null && (acc === null || u.serviceLastMin > acc)
+          ? u.serviceLastMin : acc), null),
     })),
     legs,
   };
@@ -2354,6 +2363,17 @@ export const Actions = {
       const from = fromRes.place;
       const to = toRes.place;
       const departMin = departMinute(args.time);
+      // Same place (or within a short stroll): never offer bus
+      // loops around the block — say you're already there.
+      if (haversineM(from.lat, from.lon, to.lat, to.lon) < 200) {
+        return {
+          error: "Start and destination are the same place — you're already there.",
+          errorKind: null,
+          fromName: from.name, fromLat: from.lat, fromLon: from.lon,
+          toName: to.name, toLat: to.lat, toLon: to.lon,
+          options: [], source: null,
+        };
+      }
 
       // Either end resolved offline means the live service is down (or
       // does not know the stop): plan from the bundled timetable rather
@@ -2974,8 +2994,16 @@ export const Actions = {
         data = await fetchRoute(routeName);
       } catch (e) {
         const local = offline();
-        if (!local) throw e;
-        return local;
+        if (local) return local;
+        // The feed rejecting the number (400/404 — verified: a
+        // fake route gets 400) while the bundled timetable also
+        // has no such route means it does not exist: honest
+        // not-found, not a retryable load failure. Server errors
+        // and outages stay retryable, never collapsed.
+        if (e instanceof UpstreamError && (e.status === 400 || e.status === 404)) {
+          return { error: `No bus numbered ${routeName}`, route: null, directions: [] };
+        }
+        throw e;
       }
       // Busiest direction first: the feed lists rare variants (1 trip/day)
       // ahead of the main pattern, which reads as the wrong route.
@@ -3011,13 +3039,24 @@ export const Actions = {
                 (l.stops[0]?.name.toLowerCase() === origin ? 0 : 20);
               return score(a) - score(b);
             })[0] ?? null;
+          // Union window across every bundled pattern of this
+          // route towards the same destination, so a variant
+          // pattern running later is not hidden by the main one.
+          const sameTowards = localDirs.filter(
+            (l) => l.towards.toLowerCase() === (towards ?? "").toLowerCase(),
+          );
+          const unionFirst = sameTowards.reduce<number | null>(
+            (acc, l) => (acc === null || l.firstMin < acc ? l.firstMin : acc), null);
+          const unionLast = sameTowards.reduce<number | null>(
+            (acc, l) => (l.lastMin !== null && (acc === null || l.lastMin > acc)
+              ? l.lastMin : acc), null);
           return {
             towards,
             tripsPerDay: num(d.trips_a_day),
             first: str(d.first),
             last: local?.last ?? null,
-            firstMin: local?.firstMin ?? null,
-            lastMin: local?.lastMin ?? null,
+            firstMin: unionFirst ?? local?.firstMin ?? null,
+            lastMin: unionLast ?? local?.lastMin ?? null,
             stops,
           };
         })
@@ -3025,6 +3064,11 @@ export const Actions = {
       if (directions.length === 0) {
         const local = offline();
         if (local) return local;
+        return {
+          error: str(data.error) ?? `No bus numbered ${routeName}`,
+          route: null,
+          directions: [],
+        };
       }
       return {
         error: str(data.error),

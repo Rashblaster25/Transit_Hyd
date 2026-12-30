@@ -1,4 +1,4 @@
-const CACHE_NAME = "hyderabad-bus-navigator-v2";
+const CACHE_NAME = "transit-v3";
 const APP_SHELL = [
   "./",
   "./index.html",

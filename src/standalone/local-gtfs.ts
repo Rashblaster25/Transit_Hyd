@@ -437,5 +437,30 @@ export function localServiceWindow(
     if (!best || score > best.score) best = { pattern, pos, score };
   }
   if (!best) return null;
-  return patternServiceWindow(best.pattern, best.pos);
+  // Union across patterns of this route serving the boarding stop
+  // in the same direction: the rider can board any of them, so a
+  // later-running variant must not be hidden by the busiest
+  // pattern's narrower window (and vice versa for the first bus).
+  // Without a direction, opposite-direction patterns also serve
+  // the stop, so only the best pattern's window is honest.
+  if (!towardsKey) return patternServiceWindow(best.pattern, best.pos);
+  let firstMin: number | null = null;
+  let lastMin: number | null = null;
+  for (const pattern of patterns) {
+    if (pattern.towards.toLowerCase() !== towardsKey) continue;
+    let pos = 0;
+    if (boardKey) {
+      pos = pattern.stopIdx.findIndex(
+        (idx) => data.stops[idx]?.name.toLowerCase() === boardKey,
+      );
+      if (pos < 0 || pos >= pattern.stopIdx.length - 1) continue;
+    }
+    const w = patternServiceWindow(pattern, pos);
+    if (firstMin === null || w.firstMin < firstMin) firstMin = w.firstMin;
+    if (w.lastMin !== null && (lastMin === null || w.lastMin > lastMin)) {
+      lastMin = w.lastMin;
+    }
+  }
+  if (firstMin === null) return patternServiceWindow(best.pattern, best.pos);
+  return { firstMin, lastMin };
 }
