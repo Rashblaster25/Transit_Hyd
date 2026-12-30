@@ -52,13 +52,13 @@ import {
   METRO_EVERY_MIN,
   METRO_LINES,
   METRO_WAIT_MIN,
-  METRO_CHANGE_WALK_MIN,
   findMetroStation,
+  metroInterchangeLines,
   metroLine,
   metroPath,
+  metroServiceWindow,
   metroStationsNear,
   searchMetroStations,
-  type MetroStation,
 } from "./metro-data";
 
 const API = "https://api.reclaim.city/transit/v1";
@@ -172,7 +172,50 @@ function estimateRideMin(distM: number, stops: number | null): number {
   return Math.max(3, Math.round((distM / 1000) * 4.0 + (stops ?? 0) * 0.3));
 }
 function walkMinFor(m: number): number {
-  return Math.max(1, Math.round(m / 72)); // ~4.3 km/h
+  return Math.max(1, Math.round(m / 72)); // ~4.3 km/h, m is road distance
+}
+
+/** Straight-line distance understates the walk on foot. Every
+ *  displayed walk distance/time carries a 1.25x road factor unless
+ *  a precomputed interchange distance is known — the 703 m
+ *  straight line Secunderabad bus stop -> Secunderabad West
+ *  station is ~878 m / ~12 min on foot, and the UI now says so.
+ *  Search/display thresholds stay on the straight line so the
+ *  same journeys are found; only the honest cost changes. */
+const WALK_ROAD_FACTOR = 1.25;
+function roadWalkM(straightM: number): number {
+  return Math.round(straightM * WALK_ROAD_FACTOR);
+}
+function walkMinForStraight(straightM: number): number {
+  return walkMinFor(roadWalkM(straightM));
+}
+const KNOWN_WALK_M: Record<string, number> = {
+  "secunderabad|secunderabad west": 878,
+  "secunderabad west|secunderabad": 878,
+  "jbs parade ground|parade ground": 794,
+  "parade ground|jbs parade ground": 794,
+};
+function knownWalkM(
+  fromName: string | null,
+  toName: string | null,
+  straightM?: number,
+): number | null {
+  if (!fromName || !toName) return null;
+  const norm = (n: string) => n.toLowerCase().replace(/\s+station$/i, "").trim();
+  const known = KNOWN_WALK_M[`${norm(fromName)}|${norm(toName)}`] ?? null;
+  if (known === null) return null;
+  // Same-name twin stops sit hundreds of metres apart (the
+  // "Secunderabad" stop south of the station is ~215 m from
+  // Secunderabad West, the main one 703 m): the precomputed walk
+  // only applies to the stop it was measured from, identified by
+  // its straight-line distance being in the same ballpark.
+  if (straightM !== undefined) {
+    const expectedStraight = known / WALK_ROAD_FACTOR;
+    if (straightM < expectedStraight * 0.7 || straightM > expectedStraight * 1.4) {
+      return null;
+    }
+  }
+  return known;
 }
 function waitMinFor(everyMin: number | null): number {
   return everyMin ? Math.min(15, Math.max(2, Math.round(everyMin / 2))) : 7;
@@ -357,6 +400,18 @@ interface DirectRoute {
 
 const BOARD_RADIUS_M = 1000;
 
+/** Grouping key for "flag down any of these" stretches: same board
+ *  and alight stop names AND the same physical stops (rounded to a
+ *  ~220 m grid). Same-name twins can sit 400 m apart — merging the
+ *  two "Secunderabad" stops priced one stretch's walk on the other
+ *  stop's distance. Across-the-road twins still group together. */
+function stretchGroupKey(r: DirectRoute): string {
+  const grid = (lat: number, lon: number) =>
+    `${Math.round(lat * 500)},${Math.round(lon * 500)}`;
+  return `${r.board.toLowerCase()}@${grid(r.boardLat, r.boardLon)}|` +
+    `${r.alight.toLowerCase()}@${grid(r.alightLat, r.alightLon)}`;
+}
+
 async function verifyDirectRoute(
   route: string,
   from: ResolvedPlace,
@@ -487,6 +542,11 @@ const legSchema = z.object({
    *  near the start/end of the service day; null when unknown. */
   serviceFirstMin: z.number().nullable(),
   serviceLastMin: z.number().nullable(),
+  /** Minutes waited at this leg's boarding stop/station for the
+   *  first bus/train of the day, when boarding would otherwise be
+   *  before it. Already folded into the option total; null/0 when
+   *  service is already running. Set by applyFirstServiceWaits. */
+  firstWaitMin: z.number().nullable().optional(),
   /** Stops ridden through on a bus leg (board..alight), for the route map. */
   path: z.array(z.object({ name: z.string(), lat: z.number(), lon: z.number() })),
 });
@@ -518,6 +578,28 @@ const optionSchema = z.object({
    *  ("flag down any of these" — service runs while any of them does). */
   serviceFirstMin: z.number().nullable(),
   serviceLastMin: z.number().nullable(),
+  /** Hard service-window gate verdict for the departure time asked
+   *  about, set by annotateService before the option is returned:
+   *  "running" (confirmed inside [first, last]), "unknown" (the
+   *  timetable has no complete service window for a leg — daytime
+   *  it still shows with a "Timings unverified" tag; in dead hours
+   *  it is demoted below ended options and never leads),
+   *  "last-chance" (just past the last bus/train, inside the small
+   *  grace window), "ended" or "not-started". Ended, not-started
+   *  and dead-hours-unknown options never lead — the client folds
+   *  them into collapsed sections at the bottom. */
+  serviceState: z.enum(["running", "unknown", "last-chance", "ended", "not-started"]).optional(),
+  /** True when an "unknown" option was demoted for dead hours
+   *  (23:30-05:00): the client puts it in the "Unverified timings
+   *  — may not be running" group below "Ended for today". */
+  unknownDemoted: z.boolean().optional(),
+  /** Total minutes waited for first buses/trains across the legs,
+   *  already folded into totalMin and waitMin. */
+  firstServiceWaitMin: z.number().optional(),
+  /** Plain-words reason for a non-running state ("Last 37 was
+   *  ~8:02 pm from Shopping Complex"), or the first-service wait
+   *  on a running option; null when plainly running. */
+  serviceNote: z.string().nullable().optional(),
   directRoutes: z.array(directRouteSchema),
   legs: z.array(legSchema),
 });
@@ -544,10 +626,13 @@ function legBoardHint(
  * changes), even when the three-vehicle option is faster on paper.
  * A genuinely much faster multi-change option can still win: it
  * just has to beat the simpler journey by more than the penalty
- * difference, not by a minute or two. */
-const VEHICLE_CHANGE_PENALTY_MIN = 24;
+ * difference, not by a minute or two. (24 -> 27 on 29 Dec 2026:
+ * once access/egress buses were priced as flag-down-any groups,
+ * the three-vehicle Nagole option's honest total dropped enough
+ * to sneak back ahead of the simpler Bus + Metro route by a
+ * fraction of a point; the rider's own suggested nudge.) */
+const VEHICLE_CHANGE_PENALTY_MIN = 27;
 const METRO_INTERCHANGE_PENALTY_MIN = 5;
-
 function changePenaltyMin(legs: Leg[]): number {
   const vehicles = legs.filter((l) => l.kind !== "walk");
   let penalty = 0;
@@ -562,31 +647,457 @@ function changePenaltyMin(legs: Leg[]): number {
   return penalty;
 }
 
-/** One ranking score for every journey kind, so bus-only, metro and
- *  mixed options compete on the same terms: honest total time, the
- *  change penalties above, a mild dislike of walking, and a small
- *  simplicity credit for a direct bus. */
-function journeyScore(option: JourneyOption): number {
-  const isDirectBus = option.changes === 0 && option.legs.some((l) => l.kind === "bus");
-  return (option.totalMin ?? 999) +
-    changePenaltyMin(option.legs) +
-    (option.walkMin ?? 0) * 0.15 -
-    (isDirectBus ? 4 : 0);
+/* ---------------- Hard service-window gate ----------------
+   Service windows used to render as a badge after ranking, so at
+   21:30 a journey whose first bus last ran at 20:02 could still
+   lead the list. Now every candidate leg — bus first/last at its
+   boarding stop, metro first/last train model — is checked
+   against the time the rider would actually board it (departure
+   plus the walk/wait/ride before it) BEFORE ranking, and the
+   verdict is a massive minute-equivalent penalty in every score:
+   an ended or not-yet-started journey can never outrank a running
+   one, and the client folds it into a collapsed "Ended for today"
+   section. The one softening is a small grace window just past
+   the last bus/train ("last chance" — timetables go stale and
+   last buses run late), clearly labelled and still ranked below
+   anything actually running.
+
+   Three-state status per leg (30 Dec 2026 fix): "running" only
+   when a complete [first, last] window confirms it, "unknown"
+   when the timetable has no complete window for the leg (a
+   pattern that could not be matched back to the feed has no last
+   bus; a live-planner leg the bundled timetable does not know has
+   neither), and "ended"/"not-started" when a known boundary says
+   so. Unknown used to fail open as "running", so at 00:30 an
+   unverified 250X/90D/412 option could lead and stop the list
+   honestly saying nothing is confirmed running. Now unknown is
+   fail-cautious at night: in normal daytime it still appears,
+   tagged "Timings unverified", ranked exactly as before so
+   midday lists are untouched; in dead hours (23:30-05:00) it is
+   demoted below even the ended options, into its own
+   "Unverified timings — may not be running" group, and can never
+   lead.
+
+   Boarding before the first bus/train is a real wait, on every
+   scheduled leg: waitUntilFirstDeparture = firstDeparture -
+   arrivalAtStop, folded into the option's total time and ranking
+   score (applyFirstServiceWaits) and named on the card ("First
+   Green line train ~6:04 am · ~44 min wait"). Before this, the
+   wait only nudged the score when it was under an hour and never
+   reached the shown total, so a 04:30 journey could board a
+   Green line train that had not left the depot and still look
+   like a quick hop. */
+
+const SERVICE_GRACE_MIN = 15;
+const LAST_CHANCE_PENALTY_MIN = 600;
+const ENDED_PENALTY_MIN = 9999;
+/** Dead-hours unknown sits below ended (tier 3), never leading. */
+const UNKNOWN_DEAD_PENALTY_MIN = 19998;
+const FIRST_SERVICE_WAIT_MAX_MIN = 60;
+/** Dead hours: 23:30-05:00, when an unverified window most likely
+ *  means the service has already ended for the night. */
+const DEAD_HOURS_START_MIN = 23 * 60 + 30;
+const DEAD_HOURS_END_MIN = 5 * 60;
+
+type ServiceState = "running" | "unknown" | "last-chance" | "ended" | "not-started";
+
+interface ServiceAssessment {
+  state: ServiceState;
+  /** 0 running/unknown-daytime, 1 last-chance, 2 ended/not-started,
+   *  3 unknown demoted for dead hours. */
+  tier: number;
+  /** Gate penalty including the first-service wait, for scores
+   *  computed from a total that does not yet include that wait.
+   *  journeyScore folds the wait into the total first and counts
+   *  only the part of this beyond the wait. */
+  penaltyMin: number;
+  note: string | null;
+  /** Minutes waited for first buses/trains across the legs. */
+  waitMin: number;
+  unknownDemoted: boolean;
+  /** Per-leg first-service wait, aligned with option.legs. */
+  legWaits: number[];
 }
 
-function walkLeg(role: string, m: number, walkTo: string | null = null): Leg {
+function fmtClockMin(min: number): string {
+  const m = ((Math.round(min) % 1440) + 1440) % 1440;
+  const h = Math.floor(m / 60);
+  const suffix = h >= 12 ? "pm" : "am";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${String(m % 60).padStart(2, "0")} ${suffix}`;
+}
+
+function isDeadHours(boardMin: number): boolean {
+  const m = ((boardMin % 1440) + 1440) % 1440;
+  return m >= DEAD_HOURS_START_MIN || m < DEAD_HOURS_END_MIN;
+}
+
+interface WindowVerdict {
+  state: ServiceState;
+  tier: number;
+  /** Tier penalty only; the first-service wait is separate. */
+  penaltyMin: number;
+  /** The first/last minute the verdict hangs on, for the note. */
+  boundaryMin: number | null;
+  /** Minutes to that boundary; breaks ended vs not-started ties. */
+  distanceMin: number;
+  /** Wait until the first departure, when boarding is before it. */
+  waitMin: number;
+  unknownDemoted: boolean;
+}
+
+/** Is boarding at `boardMin` inside [firstMin, lastMin]? Windows
+ *  are minutes since midnight with last possibly past 1440, and
+ *  boarding can fall either side of midnight, so yesterday's,
+ *  today's and tomorrow's windows are all tried. A complete window
+ *  confirms "running"; an incomplete one can only ever say
+ *  "unknown" (or a definite ended/not-started from the boundary
+ *  it does know) — never a fail-open "running". */
+function windowVerdict(
+  firstMin: number | null,
+  lastMin: number | null,
+  boardMin: number,
+): WindowVerdict {
+  const dead = isDeadHours(boardMin);
+  const boardClock = ((boardMin % 1440) + 1440) % 1440;
+  // Wait until today's first departure, by the clock: at 00:30 a
+  // 4:35 am first bus is a 245 min wait; at 23:55 that first bus
+  // has already run today, so there is no wait to fold in.
+  const waitToFirst = firstMin !== null && boardClock < firstMin
+    ? Math.round(firstMin - boardClock)
+    : 0;
+  const unknownVerdict = (): WindowVerdict => ({
+    state: "unknown",
+    tier: dead ? 3 : 0,
+    penaltyMin: dead ? UNKNOWN_DEAD_PENALTY_MIN : 0,
+    boundaryMin: firstMin,
+    distanceMin: 0,
+    waitMin: waitToFirst,
+    unknownDemoted: dead,
+  });
+  if (firstMin === null && lastMin === null) return unknownVerdict();
+
+  const candidates: WindowVerdict[] = [];
+  for (const shift of [-1440, 0, 1440]) {
+    const first = firstMin !== null ? firstMin + shift : null;
+    const last = lastMin !== null ? lastMin + shift : null;
+    if (first !== null && boardMin < first) {
+      const startsIn = first - boardMin;
+      // Only today's (or, past midnight, tomorrow's) first
+      // departure is a wait the rider would actually sit through;
+      // a first departure more than a service day away is not.
+      const wait = shift >= 0 && startsIn <= 720 ? Math.round(startsIn) : 0;
+      candidates.push(startsIn <= FIRST_SERVICE_WAIT_MAX_MIN
+        ? { state: "running", tier: 0, penaltyMin: 0, boundaryMin: first, distanceMin: startsIn, waitMin: wait, unknownDemoted: false }
+        : { state: "not-started", tier: 2, penaltyMin: ENDED_PENALTY_MIN, boundaryMin: first, distanceMin: startsIn, waitMin: wait, unknownDemoted: false });
+    } else if (last !== null && boardMin > last) {
+      const pastLast = boardMin - last;
+      candidates.push(pastLast <= SERVICE_GRACE_MIN
+        ? { state: "last-chance", tier: 1, penaltyMin: LAST_CHANCE_PENALTY_MIN, boundaryMin: last, distanceMin: pastLast, waitMin: 0, unknownDemoted: false }
+        : { state: "ended", tier: 2, penaltyMin: ENDED_PENALTY_MIN, boundaryMin: last, distanceMin: pastLast, waitMin: 0, unknownDemoted: false });
+    } else if (first === null || last === null) {
+      // Inside the boundary we know, blind on the other: the
+      // service may be running, but nothing confirms it.
+      candidates.push(unknownVerdict());
+    } else {
+      candidates.push({ state: "running", tier: 0, penaltyMin: 0, boundaryMin: null, distanceMin: 0, waitMin: 0, unknownDemoted: false });
+    }
+  }
+  const byDistance = (a: WindowVerdict, b: WindowVerdict) => a.distanceMin - b.distanceMin;
+  // Confirmed running beats everything, including a daytime
+  // unknown from yesterday's window.
+  const running = candidates.filter((c) => c.state === "running").sort(byDistance)[0];
+  if (running) return running;
+  const unknownDay = candidates.find((c) => c.state === "unknown" && !c.unknownDemoted);
+  if (unknownDay) return unknownDay;
+  const lastChance = candidates.filter((c) => c.state === "last-chance").sort(byDistance)[0];
+  if (lastChance) return lastChance;
+  // Dead hours with an incomplete window: fail cautious. A known
+  // first bus tomorrow does not prove tonight's service has ended
+  // (its last bus is exactly what we do not know), and a known
+  // last bus tonight does not prove it has started — either way
+  // the honest verdict is unverified, demoted below ended. Only a
+  // known last bus already passed is a definite "ended".
+  if (dead && (firstMin === null || lastMin === null)) {
+    const definitelyEnded = lastMin !== null && firstMin !== null && boardClock > lastMin;
+    if (!definitelyEnded) return unknownVerdict();
+  }
+  return candidates.sort((a, b) => a.tier - b.tier || byDistance(a, b))[0] as WindowVerdict;
+}
+
+function legServiceLabel(leg: Leg): string {
+  if (leg.kind === "metro") {
+    const line = leg.metroLine
+      ? `${leg.metroLine.charAt(0).toUpperCase()}${leg.metroLine.slice(1)} line`
+      : "metro";
+    return `${line} train`;
+  }
+  return leg.bus ?? "bus";
+}
+
+/** Gate verdict for a whole journey at a departure time: walk the
+ *  legs in order, checking each vehicle leg's service window at
+ *  the minute the rider would reach its boarding stop/station.
+ *  Elapsed time includes each leg's first-service wait, so a
+ *  later leg is checked when the rider would really board it —
+ *  not before the first train that carries them there. The worst
+ *  leg decides the state; first-service waits add up. */
+function assessOption(option: JourneyOption, departMin: number): ServiceAssessment {
+  let elapsed = 0;
+  let tier = 0;
+  let tierPenalty = 0;
+  let waitTotal = 0;
+  let unknownDemoted = false;
+  // Note priority: dead-hours unknown > ended/not-started >
+  // last-chance > daytime unknown > first-service wait.
+  let note: string | null = null;
+  let notePriority = 0;
+  let state: ServiceState = "running";
+  const legWaits: number[] = option.legs.map(() => 0);
+  option.legs.forEach((leg, legIndex) => {
+    if (leg.kind === "walk") {
+      elapsed += leg.walkMin ?? 0;
+      return;
+    }
+    // A direct group is "flag down any of these": service runs
+    // while any route in the group does, so the group's union
+    // window gates it, not just the primary route's.
+    const isDirectGroup = option.directRoutes.length > 0 && leg.kind === "bus";
+    const firstMin = isDirectGroup ? option.serviceFirstMin : leg.serviceFirstMin;
+    const lastMin = isDirectGroup ? option.serviceLastMin : leg.serviceLastMin;
+    const verdict = windowVerdict(firstMin, lastMin, departMin + elapsed);
+    const wait = verdict.waitMin;
+    legWaits[legIndex] = wait;
+    waitTotal += wait;
+    if (verdict.tier > tier) {
+      tier = verdict.tier;
+      tierPenalty = verdict.penaltyMin;
+    }
+    if (verdict.unknownDemoted) unknownDemoted = true;
+    const label = isDirectGroup ? "bus on this stretch" : legServiceLabel(leg);
+    const from = leg.board ? ` from ${leg.board}` : "";
+    const boundary = verdict.boundaryMin !== null ? fmtClockMin(verdict.boundaryMin) : "";
+    let legNote: string | null = null;
+    let priority = 0;
+    if (verdict.state === "unknown" && verdict.unknownDemoted) {
+      legNote = `Timings unverified — may not be running. The timetable has no complete service window for the ${label}${from}, so nothing confirms it runs at this hour.${wait > 0 && boundary ? ` First known ${label} ~${boundary}${from} · ~${wait} min wait, counted in the total.` : ""}`;
+      priority = 5;
+    } else if (verdict.state === "ended") {
+      legNote = `Service has ended for today — the last ${label} was ~${boundary}${from}.`;
+      priority = 4;
+    } else if (verdict.state === "not-started") {
+      legNote = `Not running yet — the first ${label} is ~${boundary}${from}${wait > 0 ? ` · ~${wait} min wait, counted in the total` : ""}.`;
+      priority = 4;
+    } else if (verdict.state === "last-chance") {
+      legNote = `Last chance — the last ${label} was ~${boundary}${from}. Timetables go stale and last services run late, so it may still come, but don't count on it.`;
+      priority = 3;
+    } else if (verdict.state === "unknown") {
+      legNote = `Timings unverified — the timetable has no complete service window for the ${label}${from}.${wait > 0 && boundary ? ` First known ${label} ~${boundary}${from} · ~${wait} min wait, counted in the total.` : ""}`;
+      priority = 2;
+    } else if (wait > 0) {
+      legNote = `First ${label} ~${boundary}${from} · ~${wait} min wait, counted in the total.`;
+      priority = 1;
+    }
+    if (legNote !== null && priority > notePriority) {
+      // A daytime-unverified leg plus a first-service wait on
+      // another leg: say both, the tag first.
+      note = priority === 2 && notePriority === 1 && note
+        ? `${legNote} ${note}`
+        : legNote;
+      notePriority = priority;
+      state = verdict.state;
+    } else if (legNote !== null && priority === 1 && notePriority === 2 && note) {
+      note = `${note} ${legNote}`;
+    }
+    elapsed += wait + waitMinFor(leg.everyMin) + (leg.rideMin ?? 0);
+  });
+  return {
+    state,
+    tier,
+    penaltyMin: tierPenalty + waitTotal,
+    note,
+    waitMin: waitTotal,
+    unknownDemoted,
+    legWaits,
+  };
+}
+
+function serviceTier(option: JourneyOption, departMin: number): number {
+  return assessOption(option, departMin).tier;
+}
+
+/** Fold the first-service wait into the option's total and wait
+ *  time, once, and stamp it on each leg for the directions. Every
+ *  ranking path either calls this (journeyScore, annotateService)
+ *  or adds assessOption's penalty — which includes the wait — to
+ *  a total that does not have it yet, so the wait is counted
+ *  exactly once in every score and always in the shown total. */
+function applyFirstServiceWaits(
+  option: JourneyOption,
+  departMin: number,
+): ServiceAssessment {
+  const assessment = assessOption(option, departMin);
+  if (option.firstServiceWaitMin === undefined) {
+    option.firstServiceWaitMin = assessment.waitMin;
+    if (assessment.waitMin > 0) {
+      if (option.totalMin !== null) option.totalMin += assessment.waitMin;
+      if (option.waitMin !== null) option.waitMin += assessment.waitMin;
+    }
+    option.legs.forEach((leg, i) => {
+      const wait = assessment.legWaits[i] ?? 0;
+      if (wait > 0) leg.firstWaitMin = wait;
+    });
+  }
+  return assessment;
+}
+
+/** Stamp each option with its gate verdict for the client. */
+function annotateService(options: JourneyOption[], departMin: number): JourneyOption[] {
+  for (const option of options) {
+    const assessment = applyFirstServiceWaits(option, departMin);
+    option.serviceState = assessment.state;
+    option.serviceNote = assessment.note;
+    option.unknownDemoted = assessment.unknownDemoted || undefined;
+  }
+  return options;
+}
+
+/** Keep the running/last-chance options (already ranked) plus a
+ *  couple of ended ones for the collapsed section and a couple of
+ *  dead-hours-unverified ones for theirs — neither ever crowds a
+ *  running option out of the list, and unverified options are not
+ *  capped away by the ended ones they sit below. */
+function capOptions(options: JourneyOption[], departMin: number): JourneyOption[] {
+  const mainPool = options.filter((o) => serviceTier(o, departMin) < 2);
+  const main = mainPool.slice(0, 4);
+  const endedPool = options.filter((o) => serviceTier(o, departMin) === 2);
+  const ended = endedPool.slice(0, 2);
+  const unknown = options.filter((o) => serviceTier(o, departMin) >= 3).slice(0, 2);
+  return [...main, ...ended, ...unknown];
+}
+
+/** Departure minute for gating: the requested leave time, else
+ *  now in Asia/Kolkata (bus and metro times are IST). */
+function departMinute(time: string | undefined): number {
+  if (time) {
+    const [h = "0", m = "0"] = time.split(":");
+    return Number(h) * 60 + Number(m);
+  }
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date());
+  const h = Number(parts.find((part) => part.type === "hour")?.value ?? 0);
+  const m = Number(parts.find((part) => part.type === "minute")?.value ?? 0);
+  return h * 60 + m;
+}
+
+/** Distance actually ridden on a vehicle leg, from its stop/station
+ *  path (straight board->alight when no path is known). */
+function legPathM(leg: Leg): number {
+  if (leg.path.length >= 2) {
+    let distM = 0;
+    for (let i = 1; i < leg.path.length; i++) {
+      const a = leg.path[i - 1];
+      const b = leg.path[i];
+      if (a && b) distM += haversineM(a.lat, a.lon, b.lat, b.lon);
+    }
+    return distM;
+  }
+  return leg.boardLat !== null && leg.boardLon !== null &&
+      leg.alightLat !== null && leg.alightLon !== null
+    ? haversineM(leg.boardLat, leg.boardLon, leg.alightLat, leg.alightLon)
+    : 0;
+}
+
+/** Circuitousness penalty, in minute-equivalents. Riding far out of
+ *  the way and back — e.g. Vayupuri -> Mettuguda, Blue line west to
+ *  Ameerpet, Red line back east to New Market, ~28 km ridden for a
+ *  ~13 km trip — used to cost nothing beyond its (already counted)
+ *  ride time, so saving a transfer walk could make a big detour
+ *  lead over the direct corridor (bus to Secunderabad, walk to
+ *  Secunderabad West, Green line to MG Bus Station, Red line to
+ *  New Market, ~18 km). Riders feel that backtracking as wrongness
+ *  beyond the minutes: the interchange is crowded, the direction
+ *  feels backwards, and a missed connection strands them further
+ *  from where they are going. Journeys whose ridden distance is
+ *  within ~1.6x the straight-line trip (normal road/rail winding —
+ *  a winding bus access leg plus two metro lines is ~1.6x)
+ *  pay nothing; beyond that the penalty grows with the excess. */
+function detourPenaltyMin(
+  option: JourneyOption,
+  from: { lat: number; lon: number } | null,
+  to: { lat: number; lon: number } | null,
+): number {
+  if (!from || !to) return 0;
+  const straightM = haversineM(from.lat, from.lon, to.lat, to.lon);
+  if (straightM < 1500) return 0;
+  const riddenM = option.legs
+    .filter((l) => l.kind !== "walk")
+    .reduce((sum, l) => sum + legPathM(l), 0);
+  if (riddenM === 0) return 0;
+  const excess = riddenM / straightM - 1.6;
+  return excess > 0 ? Math.min(30, excess * 22) : 0;
+}
+
+/** One ranking score for every journey kind, so bus-only, metro and
+ *  mixed options compete on the same terms: honest total time, the
+ *  change penalties above, a mild dislike of walking, a detour
+ *  penalty for riding out of the way and back, a small simplicity
+ *  credit for a direct bus — and the service-window gate penalty,
+ *  so nothing expired can ever lead. */
+function journeyScore(
+  option: JourneyOption,
+  departMin: number,
+  from: { lat: number; lon: number } | null = null,
+  to: { lat: number; lon: number } | null = null,
+): number {
+  const isDirectBus = option.changes === 0 && option.legs.some((l) => l.kind === "bus");
+  // Fold the first-service wait into the total before scoring;
+  // the gate penalty includes that wait, so count only the part
+  // beyond it — the wait itself is already in the total.
+  const gate = applyFirstServiceWaits(option, departMin);
+  return (option.totalMin ?? 999) +
+    changePenaltyMin(option.legs) +
+    (option.walkMin ?? 0) * 0.15 +
+    detourPenaltyMin(option, from, to) -
+    (isDirectBus ? 4 : 0) +
+    (gate.penaltyMin - gate.waitMin);
+}
+
+/** Walk leg from a straight-line distance: the leg carries the
+ *  road-factored distance/time the rider will actually walk. */
+function walkLeg(role: string, straightM: number, walkTo: string | null = null): Leg {
+  return walkLegRoad(role, roadWalkM(straightM), walkTo);
+}
+/** Walk leg from an already road-factored or precomputed distance. */
+function walkLegRoad(role: string, walkM: number, walkTo: string | null = null): Leg {
   return {
     kind: "walk", bus: null, metroLine: null, walkTo, towards: null, board: null, boardHint: null,
     boardLat: null, boardLon: null,
     alight: null, alightLat: null, alightLon: null, stops: null, everyMin: null,
-    rideMin: null, alsoWorks: [], walkMin: walkMinFor(m), walkM: m, walkRole: role,
+    rideMin: null, alsoWorks: [], walkMin: walkMinFor(walkM), walkM, walkRole: role,
     serviceFirstMin: null, serviceLastMin: null, path: [],
   };
 }
 
-function directOption(group: DirectRoute[]): JourneyOption {
-  const frequent = group.filter((r) => r.everyMin !== null && r.everyMin <= 45);
-  const usable = frequent.length >= 2 ? frequent : group;
+function directOption(group: DirectRoute[], departMin: number): JourneyOption {
+  // Gate first: routes actually running at boarding time form the
+  // group; an expired route never becomes the primary or inflates
+  // the combined frequency late in the evening. Mid-day everything
+  // is running and this changes nothing.
+  const tierOf = (r: DirectRoute) =>
+    windowVerdict(
+      r.serviceFirstMin,
+      r.serviceLastMin,
+      departMin + (r.walkFromM > 200 ? walkMinForStraight(r.walkFromM) : 0),
+    ).tier;
+  const bestTier = Math.min(...group.map(tierOf));
+  const inService = group.filter((r) => tierOf(r) === bestTier);
+  const frequent = inService.filter((r) => r.everyMin !== null && r.everyMin <= 45);
+  const usable = frequent.length >= 2 ? frequent : inService;
   const sorted = [...usable].sort(
     (a, b) => a.rideMin + waitMinFor(a.everyMin) - (b.rideMin + waitMinFor(b.everyMin)),
   );
@@ -605,11 +1116,24 @@ function directOption(group: DirectRoute[]): JourneyOption {
     seenRoutes.add(r.route);
     return true;
   });
+  // The group's union window: earliest first / latest last across
+  // the routes actually in service — what "flag down any of these"
+  // really offers, and the boundary the first-bus wait hangs on.
+  const unionFirst = usable.reduce<number | null>(
+    (acc, r) => (r.serviceFirstMin !== null && (acc === null || r.serviceFirstMin < acc)
+      ? r.serviceFirstMin : acc),
+    null,
+  );
+  const unionLast = usable.reduce<number | null>(
+    (acc, r) => (r.serviceLastMin !== null && (acc === null || r.serviceLastMin > acc)
+      ? r.serviceLastMin : acc),
+    null,
+  );
   const legs: Leg[] = [];
   let walkTotal = 0;
   if (primary.walkFromM > 350) {
-    legs.push(walkLeg("access", primary.walkFromM));
-    walkTotal += walkMinFor(primary.walkFromM);
+    legs.push(walkLeg("access", primary.walkFromM, primary.board));
+    walkTotal += walkMinForStraight(primary.walkFromM);
   }
   legs.push({
     kind: "bus", bus: primary.route, metroLine: null, walkTo: null, towards: primary.towards,
@@ -620,12 +1144,12 @@ function directOption(group: DirectRoute[]): JourneyOption {
     stops: primary.stops, everyMin: primary.everyMin, rideMin: primary.rideMin,
     alsoWorks: displayRoutes.slice(1).map((r) => r.route),
     walkMin: null, walkM: null, walkRole: null,
-    serviceFirstMin: primary.serviceFirstMin, serviceLastMin: primary.serviceLastMin,
+    serviceFirstMin: unionFirst, serviceLastMin: unionLast,
     path: primary.path,
   });
   if (primary.walkToM > 350) {
     legs.push(walkLeg("egress", primary.walkToM));
-    walkTotal += walkMinFor(primary.walkToM);
+    walkTotal += walkMinForStraight(primary.walkToM);
   }
   const nextTimes = sorted.map((r) => r.nextAt).filter((t): t is string => t !== null).sort();
   return {
@@ -637,16 +1161,8 @@ function directOption(group: DirectRoute[]): JourneyOption {
     changes: 0,
     everyMin: combinedEvery ?? primary.everyMin,
     nextBusAt: nextTimes[0] ?? null,
-    serviceFirstMin: usable.reduce<number | null>(
-      (acc, r) => (r.serviceFirstMin !== null && (acc === null || r.serviceFirstMin < acc)
-        ? r.serviceFirstMin : acc),
-      null,
-    ),
-    serviceLastMin: usable.reduce<number | null>(
-      (acc, r) => (r.serviceLastMin !== null && (acc === null || r.serviceLastMin > acc)
-        ? r.serviceLastMin : acc),
-      null,
-    ),
+    serviceFirstMin: unionFirst,
+    serviceLastMin: unionLast,
     directRoutes: displayRoutes.slice(0, 6).map((r) => ({
       route: r.route, towards: r.towards, everyMin: r.everyMin,
       nextAt:
@@ -664,32 +1180,44 @@ function directOption(group: DirectRoute[]): JourneyOption {
  *  "flag down any of these" is how riders actually use them — and keep
  *  only groups competitive with the best. Shared by the live and
  *  offline planners so both rank identically. */
-function groupDirectOptions(verified: DirectRoute[]): JourneyOption[] {
+function groupDirectOptions(verified: DirectRoute[], departMin: number): JourneyOption[] {
   const regular = verified.some((d) => d.tripsPerDay >= 10)
     ? verified.filter((d) => d.tripsPerDay >= 5)
     : verified;
   const groups = new Map<string, DirectRoute[]>();
   for (const d of regular) {
-    const key = `${d.board.toLowerCase()}|${d.alight.toLowerCase()}`;
+    const key = stretchGroupKey(d);
     const g = groups.get(key) ?? [];
     g.push(d);
     groups.set(key, g);
   }
   const rankedGroups = [...groups.values()]
-    .map((g) => ({ option: directOption(g), score: Math.min(...g.map((r) => r.score)) }))
-    .sort((a, b) => a.score - b.score);
+    .map((g) => {
+      const option = directOption(g, departMin);
+      applyFirstServiceWaits(option, departMin);
+      return { option, score: Math.min(...g.map((r) => r.score)), tier: serviceTier(option, departMin) };
+    })
+    // Service-window gate before ranking: a running group always
+    // outranks an ended one, however good its geography.
+    .sort((a, b) => a.tier - b.tier || a.score - b.score);
   return rankedGroups
     .filter((g, i) => {
       if (i === 0) return true;
       const first = rankedGroups[0]?.option;
       if (!first) return false;
-      const competitive = (g.option.totalMin ?? 999) <= (first.totalMin ?? 0) + 15;
-      const longWalk = (g.option.walkMin ?? 0) >= 8 && (first.walkMin ?? 0) <= 2;
       const firstRoutes = new Set(first.directRoutes.map((r) => r.route));
       const subset = g.option.directRoutes.every((r) => firstRoutes.has(r.route));
+      // An ended group is kept for the collapsed "Ended for today"
+      // section even when it is not competitive on time; a
+      // dead-hours-unverified group likewise for its own section
+      // below that.
+      if (g.tier >= 2) return !subset;
+      const competitive = (g.option.totalMin ?? 999) <= (first.totalMin ?? 0) + 15;
+      const longWalk = (g.option.walkMin ?? 0) >= 8 && (first.walkMin ?? 0) <= 2;
       return competitive && !longWalk && !subset;
     })
-    .slice(0, 2)
+    .filter((g, i, kept) =>
+      i < 2 || (g.tier >= 3 && kept.filter((k) => k.tier >= 3).indexOf(g) === 0))
     .map((g) => g.option);
 }
 
@@ -868,6 +1396,7 @@ function localTransferOptions(
   from: ResolvedPlace,
   to: ResolvedPlace,
   directRouteNames: Set<string>,
+  departMin: number,
 ): JourneyOption[] {
   const data = localData();
   const nearFrom = new Map(localStopsNear(from.lat, from.lon, BOARD_RADIUS_M).map((s) => [s.idx, s.distM]));
@@ -962,25 +1491,23 @@ function localTransferOptions(
         const legs: Leg[] = [];
         let walkTotal = 0;
         if (accessM > 350) {
-          legs.push(walkLeg("access", Math.round(accessM)));
-          walkTotal += walkMinFor(accessM);
+          legs.push(walkLeg("access", Math.round(accessM), boardStop?.name ?? null));
+          walkTotal += walkMinForStraight(accessM);
         }
         legs.push(busLegFromRide(ride1));
         if (changeWalkM > 120) {
-          legs.push(walkLeg("change", changeWalkM));
-          walkTotal += walkMinFor(changeWalkM);
+          legs.push(walkLeg("change", changeWalkM, destChangeStop?.name ?? changeStop.name));
+          walkTotal += walkMinForStraight(changeWalkM);
         }
         legs.push(busLegFromRide(ride2));
         if (egressM > 350) {
-          legs.push(walkLeg("egress", Math.round(egressM)));
-          walkTotal += walkMinFor(egressM);
+          legs.push(walkLeg("egress", Math.round(egressM), to.name));
+          walkTotal += walkMinForStraight(egressM);
         }
         const waitTotal = waitMinFor(pattern.everyMin) + waitMinFor(dest.pattern.everyMin);
         const rideTotal = ride1.rideMin + ride2.rideMin;
         const total = walkTotal + waitTotal + rideTotal;
-        candidates.push({
-          score: total + VEHICLE_CHANGE_PENALTY_MIN + walkTotal * 0.3,
-          option: {
+        const option: JourneyOption = {
             label: "1 change",
             totalMin: total,
             walkMin: walkTotal,
@@ -993,9 +1520,16 @@ function localTransferOptions(
               const w = patternServiceWindow(pattern, board.pos);
               return { serviceFirstMin: w.firstMin, serviceLastMin: w.lastMin };
             })(),
-            directRoutes: [],
-            legs,
-          },
+          directRoutes: [],
+          legs,
+        };
+        candidates.push({
+          // Gate before ranking: either leg expired at its boarding
+          // time sinks the candidate below every running one.
+          score: total + VEHICLE_CHANGE_PENALTY_MIN + walkTotal * 0.3 +
+            detourPenaltyMin(option, from, to) +
+            assessOption(option, departMin).penaltyMin,
+          option,
         });
       }
     }
@@ -1014,23 +1548,36 @@ function localTransferOptions(
       seenShapes.add(shape);
       return true;
     })
-    .slice(0, 3)
+    .filter((c, i, kept) =>
+      i < 3 ||
+      (serviceTier(c.option, departMin) >= 3 &&
+        kept.findIndex((k) => serviceTier(k.option, departMin) >= 3) === i))
     .map((c) => c.option);
 }
 
-function localPlan(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
+function localPlan(from: ResolvedPlace, to: ResolvedPlace, departMin: number): JourneyOption[] {
   const verified = localDirectRoutes(from, to);
-  const directOptions = groupDirectOptions(verified);
+  const directOptions = groupDirectOptions(verified, departMin);
   const directRouteNames = new Set(verified.map((d) => d.route));
-  const transfers = localTransferOptions(from, to, directRouteNames);
-  const bestTotal = directOptions[0]?.totalMin ?? transfers[0]?.totalMin ?? null;
+  const transfers = localTransferOptions(from, to, directRouteNames, departMin);
+  transfers.forEach((o) => applyFirstServiceWaits(o, departMin));
+  // Competitiveness is judged against the best option actually
+  // running, so an expired direct bus cannot crowd out a running
+  // transfer (or vice versa).
+  const runningTotals = [...directOptions, ...transfers]
+    .filter((o) => serviceTier(o, departMin) < 2)
+    .map((o) => o.totalMin ?? 999);
+  const bestTotal = runningTotals.length > 0 ? Math.min(...runningTotals) : null;
   const keptTransfers = transfers
-    .filter((t) => bestTotal === null || (t.totalMin ?? 999) <= bestTotal + (directOptions.length > 0 ? 35 : 60))
-    .slice(0, directOptions.length > 0 ? 2 : 3);
+    .filter((t) =>
+      serviceTier(t, departMin) >= 2 ||
+      bestTotal === null ||
+      (t.totalMin ?? 999) <= bestTotal + (directOptions.length > 0 ? 35 : 60))
+    .slice(0, directOptions.length > 0 ? 3 : 4);
   const options: JourneyOption[] = [...directOptions, ...keptTransfers];
   const straightM = haversineM(from.lat, from.lon, to.lat, to.lon);
   if (straightM <= 1000) {
-    const walkM = Math.round(straightM * 1.25);
+    const walkM = roadWalkM(straightM);
     options.unshift({
       label: "Just walk",
       totalMin: walkMinFor(walkM),
@@ -1043,10 +1590,10 @@ function localPlan(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
       serviceFirstMin: null,
       serviceLastMin: null,
       directRoutes: [],
-      legs: [walkLeg("egress", walkM)],
+      legs: [walkLegRoad("egress", walkM, to.name)],
     });
   }
-  return mergeMetroOptions(options, from, to);
+  return mergeMetroOptions(options, from, to, departMin);
 }
 
 /* ---------------- Metro + bus multimodal planning ----------------
@@ -1066,12 +1613,16 @@ interface AccessPlan {
   rideMin: number;
   vehicle: boolean;
   key: string;
+  /** Service-window gate penalty for the access/egress bus at its
+   *  approximate boarding time; 0 for a walk. */
+  penaltyMin: number;
 }
 
-/** Longest walk allowed between a bus stop and the metro station it
- *  feeds (or the reverse). Riders happily walk this far for the
- *  right station — e.g. Secunderabad bus stop to Secunderabad West
- *  station is ~700 m — and the walk time is counted in the total,
+/** Longest straight-line walk allowed between a bus stop and the
+ *  metro station it feeds (or the reverse). Riders happily walk
+ *  this far for the right station — e.g. Secunderabad bus stop to
+ *  Secunderabad West station is 703 m straight-line, ~878 m on
+ *  foot — and the road-factored walk time is counted in the total,
  *  so allowing it never makes a journey look faster than it is. */
 const STATION_WALK_TRANSFER_MAX_M = 850;
 
@@ -1084,36 +1635,95 @@ function busAccessPlan(
   to: ResolvedPlace,
   walkEndTo: string | null,
   stationEnd: "from" | "to",
+  boardMinApprox: number,
+  stationWalkCapM: number = STATION_WALK_TRANSFER_MAX_M,
 ): AccessPlan | null {
   const routes = localDirectRoutes(from, to).filter((r) =>
-    (stationEnd === "to" ? r.walkToM : r.walkFromM) <= STATION_WALK_TRANSFER_MAX_M,
+    (stationEnd === "to" ? r.walkToM : r.walkFromM) <= stationWalkCapM,
   );
   if (routes.length === 0) return null;
   const regular = routes.some((r) => r.tripsPerDay >= 10)
     ? routes.filter((r) => r.tripsPerDay >= 5)
     : routes;
-  const totalOf = (r: DirectRoute) =>
-    (r.walkFromM > 200 ? walkMinFor(r.walkFromM) : 0) +
-    waitMinFor(r.everyMin) +
-    r.rideMin +
-    (r.walkToM > 200 ? walkMinFor(r.walkToM) : 0);
-  const primary = [...regular].sort((a, b) => totalOf(a) - totalOf(b))[0];
-  if (!primary) return null;
-  const group = regular.filter(
-    (r) => r.board.toLowerCase() === primary.board.toLowerCase() &&
-      r.alight.toLowerCase() === primary.alight.toLowerCase(),
-  );
-  const freqPerHour = group.reduce(
-    (sum, r) => sum + (r.everyMin && r.everyMin > 0 ? 60 / r.everyMin : 0),
-    0,
-  );
-  const combinedEvery = freqPerHour > 0 ? Math.max(2, Math.round(60 / freqPerHour)) : primary.everyMin;
-  const wait = waitMinFor(combinedEvery);
+  const walkOf = (r: DirectRoute) =>
+    (r.walkFromM > 200 ? walkMinForStraight(r.walkFromM) : 0) +
+    (r.walkToM > 200 ? walkMinForStraight(r.walkToM) : 0);
+  // Gate before choosing: a bus still running at boarding time
+  // beats a quicker-on-paper expired one (the 21:30 case: the 37
+  // to Secunderabad last ran at 20:02, so another access bus that
+  // is still running must surface instead).
+  const verdictOf = (r: DirectRoute) =>
+    windowVerdict(
+      r.serviceFirstMin,
+      r.serviceLastMin,
+      boardMinApprox + (r.walkFromM > 200 ? walkMinForStraight(r.walkFromM) : 0),
+    );
+  // Evaluate board/alight GROUPS, not single patterns: riders flag
+  // down any bus on the stretch, so a group's combined frequency
+  // and union service window are what they actually experience.
+  // Picking a primary pattern by its individual frequency first
+  // priced the Vayupuri -> Secunderabad access leg on a lone
+  // 16A/47L (43 min ride) and gated it on that pattern's window,
+  // when the 16AK/16A group over the same stops runs every ~2 min
+  // with a 39 min ride — enough to bury the Secunderabad West
+  // walk-transfer journey under a Mettuguda -> Ameerpet detour.
+  const groups = new Map<string, DirectRoute[]>();
+  for (const r of regular) {
+    const key = stretchGroupKey(r);
+    const g = groups.get(key) ?? [];
+    g.push(r);
+    groups.set(key, g);
+  }
+  const evaluated = [...groups.values()].map((routesInGroup) => {
+    const bestTier = Math.min(...routesInGroup.map((r) => verdictOf(r).tier));
+    const inService = routesInGroup.filter((r) => verdictOf(r).tier === bestTier);
+    const freqPerHour = inService.reduce(
+      (sum, r) => sum + (r.everyMin && r.everyMin > 0 ? 60 / r.everyMin : 0),
+      0,
+    );
+    const combinedEvery = freqPerHour > 0
+      ? Math.max(2, Math.round(60 / freqPerHour))
+      : inService[0]?.everyMin ?? null;
+    const wait = waitMinFor(combinedEvery);
+    const primary = [...inService].sort(
+      (a, b) => walkOf(a) + a.rideMin - (walkOf(b) + b.rideMin),
+    )[0] as DirectRoute;
+    const unionFirst = inService.reduce<number | null>(
+      (acc, r) => (r.serviceFirstMin !== null && (acc === null || r.serviceFirstMin < acc)
+        ? r.serviceFirstMin : acc),
+      null,
+    );
+    const unionLast = inService.reduce<number | null>(
+      (acc, r) => (r.serviceLastMin !== null && (acc === null || r.serviceLastMin > acc)
+        ? r.serviceLastMin : acc),
+      null,
+    );
+    // Sorting total includes the wait for the group's first bus,
+    // so a pre-service group never beats a running one on paper.
+    const firstWait = windowVerdict(
+      unionFirst,
+      unionLast,
+      boardMinApprox + (primary.walkFromM > 200 ? walkMinForStraight(primary.walkFromM) : 0),
+    ).waitMin;
+    return {
+      group: inService,
+      primary,
+      combinedEvery,
+      wait,
+      tier: bestTier,
+      total: walkOf(primary) + wait + firstWait + primary.rideMin,
+      unionFirst,
+      unionLast,
+    };
+  }).sort((a, b) => a.tier - b.tier || a.total - b.total);
+  const chosen = evaluated[0];
+  if (!chosen) return null;
+  const { group, primary, combinedEvery, wait } = chosen;
   const legs: Leg[] = [];
   let walkTotal = 0;
   if (primary.walkFromM > 200) {
     legs.push(walkLeg("access", primary.walkFromM, primary.board));
-    walkTotal += walkMinFor(primary.walkFromM);
+    walkTotal += walkMinForStraight(primary.walkFromM);
   }
   const alsoWorks = [...new Set(group.map((r) => r.route))]
     .filter((r) => r !== primary.route)
@@ -1128,12 +1738,22 @@ function busAccessPlan(
     stops: primary.stops, everyMin: combinedEvery, rideMin: primary.rideMin,
     alsoWorks,
     walkMin: null, walkM: null, walkRole: null,
-    serviceFirstMin: primary.serviceFirstMin, serviceLastMin: primary.serviceLastMin,
+    // "Flag down any of these": the leg's service window is the
+    // group's union, so the gate never kills a journey whose
+    // also-works bus is still running (or waves through one whose
+    // whole group has ended).
+    serviceFirstMin: chosen.unionFirst, serviceLastMin: chosen.unionLast,
     path: primary.path,
   });
   if (primary.walkToM > 200) {
-    legs.push(walkLeg(walkEndTo ? "change" : "egress", primary.walkToM, walkEndTo));
-    walkTotal += walkMinFor(primary.walkToM);
+    const known = knownWalkM(primary.alight, walkEndTo, primary.walkToM);
+    if (known !== null) {
+      legs.push(walkLegRoad(walkEndTo ? "change" : "egress", known, walkEndTo ?? to.name));
+      walkTotal += walkMinFor(known);
+    } else {
+      legs.push(walkLeg(walkEndTo ? "change" : "egress", primary.walkToM, walkEndTo ?? to.name));
+      walkTotal += walkMinForStraight(primary.walkToM);
+    }
   }
   return {
     legs,
@@ -1143,45 +1763,69 @@ function busAccessPlan(
     rideMin: primary.rideMin,
     vehicle: true,
     key: `bus:${primary.route}@${primary.board}>${primary.alight}`,
+    penaltyMin: (() => {
+      const verdict = windowVerdict(
+        chosen.unionFirst,
+        chosen.unionLast,
+        boardMinApprox + (primary.walkFromM > 200 ? walkMinForStraight(primary.walkFromM) : 0),
+      );
+      // Tier penalty plus the wait for the first bus, which the
+      // access total does not include yet.
+      return verdict.penaltyMin + verdict.waitMin;
+    })(),
   };
 }
 
 function walkAccessPlan(distM: number, walkTo: string, role: string): AccessPlan {
-  const walkM = Math.round(distM * 1.25);
-  const walkMin = distM <= 120 ? 0 : walkMinFor(walkM);
+  const walkMin = distM <= 120 ? 0 : walkMinForStraight(distM);
   return {
-    legs: walkMin > 0 ? [walkLeg(role, walkM, walkTo)] : [],
+    legs: walkMin > 0 ? [walkLeg(role, distM, walkTo)] : [],
     totalMin: walkMin,
     walkMin,
     waitMin: 0,
     rideMin: 0,
     vehicle: false,
     key: `walk:${walkTo}`,
+    penaltyMin: 0,
   };
 }
 
 /** How to reach a metro station from the origin: walk if close,
  *  otherwise the best bus to the station, whichever is honestly
  *  quicker (walking preferred on a near-tie — no waiting). */
-function accessToStation(from: ResolvedPlace, station: MetroStation): AccessPlan | null {
+function accessToStation(
+  from: ResolvedPlace,
+  station: { name: string; lat: number; lon: number },
+  departMin: number,
+  walkCapM = 1400,
+  busStationWalkCapM: number = STATION_WALK_TRANSFER_MAX_M,
+): AccessPlan | null {
   const distM = haversineM(from.lat, from.lon, station.lat, station.lon);
-  const walk = distM <= 1400 ? walkAccessPlan(distM, `${station.name} station`, "access") : null;
+  const walk = distM <= walkCapM ? walkAccessPlan(distM, `${station.name} station`, "access") : null;
   if (distM <= 500) return walk;
   const bus = busAccessPlan(
     from,
     { name: station.name, lat: station.lat, lon: station.lon, query: station.name },
     `${station.name} station`,
     "to",
+    departMin,
+    busStationWalkCapM,
   );
   if (!bus) return walk;
   if (!walk) return bus;
-  return bus.totalMin + 4 < walk.totalMin ? bus : walk;
+  return bus.totalMin + bus.penaltyMin + 4 < walk.totalMin ? bus : walk;
 }
 
 /** How to get from a metro station to the destination. */
-function egressFromStation(station: MetroStation, to: ResolvedPlace): AccessPlan | null {
+function egressFromStation(
+  station: { name: string; lat: number; lon: number },
+  to: ResolvedPlace,
+  departMin: number,
+  walkCapM = 1400,
+  busStationWalkCapM: number = STATION_WALK_TRANSFER_MAX_M,
+): AccessPlan | null {
   const distM = haversineM(station.lat, station.lon, to.lat, to.lon);
-  const walk = distM <= 1400
+  const walk = distM <= walkCapM
     ? walkAccessPlan(distM, to.name ?? "your destination", "egress")
     : null;
   if (distM <= 500) return walk;
@@ -1190,13 +1834,18 @@ function egressFromStation(station: MetroStation, to: ResolvedPlace): AccessPlan
     to,
     null,
     "from",
+    // The last-mile bus boards after the ride, whose length
+    // depends on the entry station; ~40 min is the honest middle.
+    // The whole-journey gate re-checks the exact boarding minute.
+    departMin + 40,
+    busStationWalkCapM,
   );
   if (!bus) return walk;
   if (!walk) return bus;
-  return bus.totalMin + 4 < walk.totalMin ? bus : walk;
+  return bus.totalMin + bus.penaltyMin + 4 < walk.totalMin ? bus : walk;
 }
 
-function metroOptions(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
+function metroOptions(from: ResolvedPlace, to: ResolvedPlace, departMin: number): JourneyOption[] {
   // Wide enough that the station a rider would actually use is in
   // the list even when several nearer stations sit on the wrong
   // line (from Vayupuri, Secunderabad West is only the 7th-nearest
@@ -1206,14 +1855,14 @@ function metroOptions(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
   if (entryCandidates.length === 0 || exitCandidates.length === 0) return [];
   const accessByStation = new Map<string, AccessPlan | null>();
   for (const { station } of entryCandidates) {
-    accessByStation.set(station.name, accessToStation(from, station));
+    accessByStation.set(station.name, accessToStation(from, station, departMin));
   }
   const egressByStation = new Map<string, AccessPlan | null>();
   for (const { station } of exitCandidates) {
-    egressByStation.set(station.name, egressFromStation(station, to));
+    egressByStation.set(station.name, egressFromStation(station, to, departMin));
   }
 
-  const candidates: { option: JourneyOption; score: number; shape: string }[] = [];
+  const candidates: { option: JourneyOption; score: number; shape: string; exitName: string }[] = [];
   for (const { station: entry } of entryCandidates) {
     const access = accessByStation.get(entry.name);
     if (!access) continue;
@@ -1225,13 +1874,21 @@ function metroOptions(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
       if (!path || path.stops < 2) continue;
       const legs: Leg[] = [...access.legs];
       path.legs.forEach((metroLeg, i) => {
-        if (i > 0) {
-          // Interchange: walk between platforms, then wait for the
-          // next train on the new line.
+        // Transfer before this leg: transfers align between legs,
+        // plus a possible leading linked-station walk when the entry
+        // station's line cannot start the ride (Parade Ground entry
+        // for a Green ride boards at JBS Parade Ground).
+        const transfer = path.transfers[i - 1 + (path.transfers.length - (path.legs.length - 1))];
+        if (transfer) {
+          const linked = transfer.from !== transfer.to;
           legs.push({
-            ...walkLeg("change", METRO_CHANGE_WALK_MIN * 72, `${metroLine(metroLeg.line).name} platform`),
-            walkMin: METRO_CHANGE_WALK_MIN,
-            walkM: null,
+            ...walkLegRoad(
+              "change",
+              transfer.walkM ?? transfer.walkMin * 72,
+              linked ? `${transfer.to} station` : `${metroLine(metroLeg.line).name} platform`,
+            ),
+            walkMin: transfer.walkMin,
+            walkM: transfer.walkM,
           });
         }
         const boardStation = metroLeg.path[0];
@@ -1246,39 +1903,62 @@ function metroOptions(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
           stops: metroLeg.stops, everyMin: METRO_EVERY_MIN, rideMin: metroLeg.rideMin,
           alsoWorks: [],
           walkMin: null, walkM: null, walkRole: null,
-          serviceFirstMin: null, serviceLastMin: null,
+          ...(() => {
+            const w = metroServiceWindow(metroLeg.line, metroLeg.board, metroLeg.towards);
+            return { serviceFirstMin: w?.firstMin ?? null, serviceLastMin: w?.lastMin ?? null };
+          })(),
           path: metroLeg.path,
         });
       });
       legs.push(...egress.legs);
       const vehicleLegs = legs.filter((l) => l.kind !== "walk");
       const changes = Math.max(0, vehicleLegs.length - 1);
-      const interchangeMin = path.changes * (METRO_CHANGE_WALK_MIN + METRO_WAIT_MIN);
-      const waitTotal = access.waitMin + METRO_WAIT_MIN + path.changes * METRO_WAIT_MIN + egress.waitMin;
-      const walkTotal = access.walkMin + path.changes * METRO_CHANGE_WALK_MIN + egress.walkMin;
+      const transferWalkMin = path.transfers.reduce((sum, t) => sum + t.walkMin, 0);
+      const interchangeMin = transferWalkMin + path.transfers.length * METRO_WAIT_MIN;
+      const waitTotal = access.waitMin + METRO_WAIT_MIN + path.transfers.length * METRO_WAIT_MIN + egress.waitMin;
+      const walkTotal = access.walkMin + transferWalkMin + egress.walkMin;
       const rideTotal = access.rideMin + path.rideMin + egress.rideMin;
       const total = access.totalMin + METRO_WAIT_MIN + path.rideMin + interchangeMin + egress.totalMin;
       const parts = vehicleLegs.map((l) =>
         l.kind === "metro" ? "Metro" : "Bus",
       ).filter((part, i, all) => i === 0 || part !== all[i - 1]);
-      const firstBusLeg = legs.find((l) => l.kind === "bus");
-      candidates.push({
-        score: total + changePenaltyMin(legs) + walkTotal * 0.2,
-        shape: `${entry.name}>${exit.name}|${path.legs.map((l) => l.line).join(",")}|${access.key}|${egress.key}`,
-        option: {
+      const firstVehicleLeg = legs.find((l) => l.kind !== "walk");
+      const option: JourneyOption = {
           label: parts.join(" + "),
           totalMin: total,
           walkMin: walkTotal,
           waitMin: waitTotal,
           rideMin: rideTotal,
           changes,
-          everyMin: vehicleLegs[0]?.everyMin ?? METRO_EVERY_MIN,
-          nextBusAt: null,
-          serviceFirstMin: firstBusLeg?.serviceFirstMin ?? null,
-          serviceLastMin: firstBusLeg?.serviceLastMin ?? null,
-          directRoutes: [],
-          legs,
-        },
+        everyMin: vehicleLegs[0]?.everyMin ?? METRO_EVERY_MIN,
+        nextBusAt: null,
+        serviceFirstMin: firstVehicleLeg?.serviceFirstMin ?? null,
+        serviceLastMin: firstVehicleLeg?.serviceLastMin ?? null,
+        directRoutes: [],
+        legs,
+      };
+      candidates.push({
+        // Gate before ranking: access bus, every metro leg and the
+        // last-mile bus checked at their boarding minutes. Same
+        // terms as journeyScore (walk dislike, detour penalty) so
+        // candidate pruning never disagrees with final ranking.
+        score: total + changePenaltyMin(legs) + walkTotal * 0.15 +
+          detourPenaltyMin(option, from, to) +
+          assessOption(option, departMin).penaltyMin,
+        // Route signature: line sequence + interchange stations +
+        // how the journey finishes (walk from the exit station, or
+        // a last-mile bus). Boarding/alighting the same line one
+        // station earlier or later (Mettuguda vs Secunderabad East,
+        // both Blue -> Ameerpet -> Red; Nagole vs Uppal, both Blue
+        // then a bus south) is the same choice to a rider, while a
+        // different corridor (Green -> MG Bus Station -> Red, or
+        // metro all the way then walk) is a genuinely different
+        // journey and must never be crowded out by variants.
+        shape: `${path.legs.map((l) => l.line).join(",")}@${
+          path.legs.slice(0, -1).map((l) => l.alight).join(",")
+        }|${egress.vehicle ? "bus" : "walk"}`,
+        exitName: exit.name,
+        option,
       });
     }
   }
@@ -1287,22 +1967,25 @@ function metroOptions(from: ResolvedPlace, to: ResolvedPlace): JourneyOption[] {
   const perExitStation = new Map<string, number>();
   return candidates
     .filter((c) => {
-      // Same entry/exit stations with a different access bus is one
-      // choice to a rider, not two list entries.
-      const shape = c.shape.split("|").slice(0, 2).join("|");
-      if (seenShapes.has(shape)) return false;
-      // Cap near-duplicates through the same exit station (three
-      // ways to reach Nagole and then a bus) so a simpler journey
+      // One candidate per route signature: near-duplicates boarding
+      // the same line at neighbouring stations must not crowd out a
+      // structurally different corridor. (The old per-exit cap of 2
+      // kept Mettuguda->Ameerpet and Secunderabad East->Ameerpet
+      // and dropped the Secunderabad West Green-line journey to
+      // New Market entirely.)
+      if (seenShapes.has(c.shape)) return false;
+      // Still cap candidates through one exit station (three ways
+      // to reach Nagole and then a bus) so a simpler journey
       // through a different exit — metro all the way to LB Nagar —
       // is never crowded out of the candidate list.
-      const exitStation = c.shape.split(">")[1]?.split("|")[0] ?? "";
+      const exitStation = c.exitName;
       const throughExit = perExitStation.get(exitStation) ?? 0;
-      if (throughExit >= 2) return false;
-      seenShapes.add(shape);
+      if (throughExit >= 3) return false;
+      seenShapes.add(c.shape);
       perExitStation.set(exitStation, throughExit + 1);
       return true;
     })
-    .slice(0, 5)
+    .slice(0, 6)
     .map((c) => c.option);
 }
 
@@ -1315,30 +1998,58 @@ function mergeMetroOptions(
   busOptions: JourneyOption[],
   from: ResolvedPlace,
   to: ResolvedPlace,
+  departMin: number,
 ): JourneyOption[] {
   const walkOption = busOptions.find((o) => o.legs.every((l) => l.kind === "walk"));
   const rest = busOptions.filter((o) => o !== walkOption);
-  const metro = metroOptions(from, to);
-  if (metro.length === 0) return busOptions;
-  const pool = [...rest, ...metro].sort((a, b) => journeyScore(a) - journeyScore(b));
-  const bestTotal = Math.min(...pool.map((o) => o.totalMin ?? 999));
+  const metro = metroOptions(from, to, departMin);
+  // journeyScore carries the service-window gate penalty, so the
+  // pool order is running first, last-chance next, ended last —
+  // an expired option can never lead, whatever its paper time.
+  const pool = [...rest, ...metro].sort(
+    (a, b) => journeyScore(a, departMin, from, to) - journeyScore(b, departMin, from, to),
+  );
+  const mainPool = pool.filter((o) => serviceTier(o, departMin) < 2);
+  const endedPool = pool.filter((o) => serviceTier(o, departMin) === 2);
+  const unknownPool = pool.filter((o) => serviceTier(o, departMin) >= 3);
+  const bestTotal = mainPool.length > 0
+    ? Math.min(...mainPool.map((o) => o.totalMin ?? 999))
+    : Math.min(...pool.map((o) => o.totalMin ?? 999), 999);
   const kept: JourneyOption[] = [];
   let metroKept = 0;
-  const bestMetro = metro[0];
-  const bestDirectBus = rest.find(
+  let lastChanceMetroKept = 0;
+  const bestMetro = mainPool.find((o) => o.legs.some((l) => l.kind === "metro"));
+  const bestDirectBus = mainPool.find(
     (o) => o.changes === 0 && o.legs.some((l) => l.kind === "bus"),
   );
-  for (const option of pool) {
+  for (const option of mainPool) {
     if (kept.length >= 4) break;
     const isMetro = option.legs.some((l) => l.kind === "metro");
-    if (isMetro && rest.length > 0 && metroKept >= 2) continue;
+    const tier = serviceTier(option, departMin);
+    // At most two running metro options when bus options exist, so
+    // a bus alternative stays visible — but the best last-chance
+    // metro corridor still surfaces below them, labelled, instead
+    // of being crowded out by running variants of another corridor
+    // (22:15 Vayupuri -> New Market: the Green-line journey, just
+    // past the last modelled Green train, must be shown as the
+    // last-chance option it is, not silently dropped).
+    if (isMetro && rest.length > 0 && tier === 0 && metroKept >= 2) continue;
+    if (isMetro && tier === 1 && lastChanceMetroKept >= 1) continue;
     const isBestOfKind = option === bestMetro || option === bestDirectBus;
     if (!isBestOfKind && (option.totalMin ?? 999) > bestTotal + 35) continue;
     if (isBestOfKind && kept.length > 0 && (option.totalMin ?? 999) > bestTotal + 45) continue;
     kept.push(option);
-    if (isMetro) metroKept += 1;
+    if (isMetro && tier === 0) metroKept += 1;
+    if (isMetro && tier === 1) lastChanceMetroKept += 1;
   }
-  return walkOption ? [walkOption, ...kept.slice(0, 3)] : kept;
+  // Ended/not-started options ride along at the bottom for the
+  // collapsed section, dead-hours-unverified below them; neither
+  // ever takes a running option's slot.
+  const ended = endedPool.slice(0, 2);
+  const unknown = unknownPool.slice(0, 2);
+  return walkOption
+    ? [walkOption, ...kept.slice(0, 3), ...ended, ...unknown]
+    : [...kept, ...ended, ...unknown];
 }
 
 /** Stops ridden through on a planner leg, from the route's own stop list:
@@ -1517,7 +2228,9 @@ async function tracePath(points: TracePoint[], profile: "car" | "foot"): Promise
 export const Actions = {
   searchPlaces: defineAction({
     description: "Searches Hyderabad bus stops, landmarks and metro stations by name for the From/To autocomplete.",
-    request: z.object({ q: z.string().trim().min(1).max(80) }),
+    request: z.object({
+      q: z.string().trim().min(1).max(80),
+    }),
     response: z.object({ places: z.array(placeSchema) }),
     async handler(_ctx, args) {
       // Metro stations are bundled offline and always searchable;
@@ -1540,7 +2253,7 @@ export const Actions = {
         const bus = busPlaces.filter((b) => !metroNames.has(b.name.toLowerCase()));
         const strong = metroPlaces.filter((m) => m.strong).map(({ strong: _s, ...rest }) => rest);
         const weak = metroPlaces.filter((m) => !m.strong).map(({ strong: _s, ...rest }) => rest);
-        return [...strong, ...bus, ...weak].slice(0, 8);
+        return [...strong, ...bus, ...weak].slice(0, 9);
       };
       let data: Record<string, unknown>;
       try {
@@ -1619,7 +2332,10 @@ export const Actions = {
       source: z.string().nullable(),
     }),
     async handler(_ctx, args) {
-      const [fromRes, toRes] = await Promise.all([resolvePlace(args.from), resolvePlace(args.to)]);
+      const [fromRes, toRes] = await Promise.all([
+        resolvePlace(args.from),
+        resolvePlace(args.to),
+      ]);
       if (fromRes.kind !== "place" || toRes.kind !== "place") {
         const unavailable = fromRes.kind === "unavailable" || toRes.kind === "unavailable";
         const missing = fromRes.kind !== "place" ? args.from : args.to;
@@ -1637,12 +2353,14 @@ export const Actions = {
       }
       const from = fromRes.place;
       const to = toRes.place;
+      const departMin = departMinute(args.time);
 
       // Either end resolved offline means the live service is down (or
       // does not know the stop): plan from the bundled timetable rather
       // than waiting on more doomed live calls.
       if (fromRes.offline || toRes.offline) {
-        const options = localPlan(from, to);
+        const planned = localPlan(from, to, departMin);
+        const options = annotateService(planned, departMin);
         return {
           error: options.length === 0
             ? "No journey found between those places in the timetable."
@@ -1694,7 +2412,7 @@ export const Actions = {
       const regular = verified.some((d) => d.tripsPerDay >= 10)
         ? verified.filter((d) => d.tripsPerDay >= 5)
         : verified;
-      const directOptions = groupDirectOptions(verified);
+      const directOptions = groupDirectOptions(verified, departMin);
 
       // --- Transfer options from the upstream planner, re-timed + re-ranked.
       const rawOptions = arr(planData.options);
@@ -1740,14 +2458,16 @@ export const Actions = {
         for (const leg of arr(opt.legs)) {
           const bus = str(leg.bus);
           if (!bus) {
-            const wm = num(leg.walk_min) ?? 0;
+            const feedWalkM = num(leg.walk_m);
+            const walkM = feedWalkM !== null ? roadWalkM(feedWalkM) : null;
+            const wm = walkM !== null ? walkMinFor(walkM) : (num(leg.walk_min) ?? 0);
             walkTotal += wm;
             if (wm > 0) {
               legs.push({
                 kind: "walk", bus: null, metroLine: null, walkTo: null, towards: null, board: null, boardHint: null,
                 boardLat: null, boardLon: null,
                 alight: null, alightLat: null, alightLon: null, stops: null, everyMin: null,
-                rideMin: null, alsoWorks: [], walkMin: wm, walkM: num(leg.walk_m),
+                rideMin: null, alsoWorks: [], walkMin: wm, walkM,
                 walkRole: str(leg.role),
                 serviceFirstMin: null, serviceLastMin: null, path: [],
               });
@@ -1793,6 +2513,16 @@ export const Actions = {
           });
         }
         if (busCount === 0) continue;
+        // Name where each walk leg leads (the next boarding stop, or
+        // the destination) so the UI can surface it explicitly
+        // instead of hiding it inside a change pill.
+        legs.forEach((leg, i) => {
+          if (leg.kind !== "walk" || leg.walkTo) return;
+          const nextVehicle = legs.slice(i + 1).find((l) => l.kind !== "walk");
+          leg.walkTo = leg.walkRole === "egress"
+            ? to.name
+            : nextVehicle?.board ?? to.name;
+        });
         const changes = busCount - 1;
         // Our verified direct buses supersede planner "direct" options, and
         // a journey that starts on a direct bus but then changes is silly.
@@ -1803,9 +2533,7 @@ export const Actions = {
         if (seen.has(key)) continue;
         seen.add(key);
         const total = walkTotal + waitTotal + rideTotal;
-        transferOptions.push({
-          score: total + changes * VEHICLE_CHANGE_PENALTY_MIN + walkTotal * 0.3,
-          option: {
+        const option: JourneyOption = {
             label: changes === 0 ? "Direct · no changes" : changes === 1 ? "1 change" : `${changes} changes`,
             totalMin: total,
             walkMin: walkTotal,
@@ -1816,20 +2544,35 @@ export const Actions = {
             nextBusAt: null,
             serviceFirstMin: legs.find((l) => l.kind === "bus")?.serviceFirstMin ?? null,
             serviceLastMin: legs.find((l) => l.kind === "bus")?.serviceLastMin ?? null,
-            directRoutes: [],
-            legs,
-          },
+          directRoutes: [],
+          legs,
+        };
+        transferOptions.push({
+          score: total + changes * VEHICLE_CHANGE_PENALTY_MIN + walkTotal * 0.3 +
+            detourPenaltyMin(option, from, to) +
+            assessOption(option, departMin).penaltyMin,
+          option,
         });
       }
       transferOptions.sort((a, b) => a.score - b.score);
+      transferOptions.forEach((t) => applyFirstServiceWaits(t.option, departMin));
       const sensible = transferOptions.filter((t) => t.option.changes <= 2);
       const pool = sensible.length > 0 ? sensible : transferOptions;
       // Don't pad the list with journeys far worse than the best option:
       // a bad alternative undermines trust in the good one.
-      const bestTotal = directOptions[0]?.totalMin ?? pool[0]?.option.totalMin ?? null;
+      const runningTotals = [
+        ...directOptions,
+        ...pool.map((t) => t.option),
+      ]
+        .filter((o) => serviceTier(o, departMin) < 2)
+        .map((o) => o.totalMin ?? 999);
+      const bestTotal = runningTotals.length > 0 ? Math.min(...runningTotals) : null;
       const transfers = pool
-        .filter((t) => bestTotal === null || (t.option.totalMin ?? 999) <= bestTotal + (directOptions.length > 0 ? 35 : 60))
-        .slice(0, directOptions.length > 0 ? 2 : 3)
+        .filter((t) =>
+          serviceTier(t.option, departMin) >= 2 ||
+          bestTotal === null ||
+          (t.option.totalMin ?? 999) <= bestTotal + (directOptions.length > 0 ? 35 : 60))
+        .slice(0, directOptions.length > 0 ? 3 : 4)
         .map((t) => t.option);
 
       let options: JourneyOption[] = [...directOptions, ...transfers];
@@ -1837,7 +2580,7 @@ export const Actions = {
       // Short hop? Walking may honestly be the simplest answer.
       const straightM = haversineM(from.lat, from.lon, to.lat, to.lon);
       if (straightM <= 1000) {
-        const walkM = Math.round(straightM * 1.25);
+        const walkM = roadWalkM(straightM);
         options.unshift({
           label: "Just walk",
           totalMin: walkMinFor(walkM),
@@ -1850,27 +2593,33 @@ export const Actions = {
           serviceFirstMin: null,
           serviceLastMin: null,
           directRoutes: [],
-          legs: [walkLeg("egress", walkM)],
+          legs: [walkLegRoad("egress", walkM, to.name)],
         });
       }
 
       // Metro (bundled, offline) joins the same honest ranking:
       // it leads only when it genuinely beats the bus on total time.
-      options = mergeMetroOptions(options, from, to);
+      options = mergeMetroOptions(options, from, to, departMin);
 
       // Cross-check against the bundled timetable: if the live answer
       // has no bus journey at all, or no direct bus where the timetable
       // has one (partial live failure — departures/route calls dropped
       // while place lookup worked), the offline plan is the honest one.
-      const hasBus = options.some((o) => o.legs.some((l) => l.kind === "bus"));
+      const hasBus = options.some(
+        (o) => serviceTier(o, departMin) < 2 && o.legs.some((l) => l.kind === "bus"),
+      );
       const hasDirect = options.some(
-        (o) => o.changes === 0 && o.legs.some((l) => l.kind === "bus"),
+        (o) => serviceTier(o, departMin) < 2 && o.changes === 0 &&
+          o.legs.some((l) => l.kind === "bus"),
       );
       if (!hasBus || !hasDirect) {
-        const offline = localPlan(from, to);
-        const offlineHasBus = offline.some((o) => o.legs.some((l) => l.kind === "bus"));
+        const offline = localPlan(from, to, departMin);
+        const offlineHasBus = offline.some(
+          (o) => serviceTier(o, departMin) < 2 && o.legs.some((l) => l.kind === "bus"),
+        );
         const offlineHasDirect = offline.some(
-          (o) => o.changes === 0 && o.legs.some((l) => l.kind === "bus"),
+          (o) => serviceTier(o, departMin) < 2 && o.changes === 0 &&
+            o.legs.some((l) => l.kind === "bus"),
         );
         if (offlineHasBus && (!hasBus || offlineHasDirect)) {
           return {
@@ -1882,7 +2631,7 @@ export const Actions = {
             toName: to.name,
             toLat: to.lat,
             toLon: to.lon,
-            options: offline,
+            options: annotateService(offline, departMin),
             source: "offline-timetable",
           };
         }
@@ -1899,7 +2648,7 @@ export const Actions = {
         toName: to.name,
         toLat: to.lat,
         toLon: to.lon,
-        options: options.slice(0, 4),
+        options: annotateService(capOptions(options, departMin), departMin),
         source: str(planData.source),
       };
     },
@@ -1940,7 +2689,7 @@ export const Actions = {
         }[],
       ) => {
         const metro = metroStationsNear(args.lat, args.lon, args.radiusM).map(({ station, distM }) => {
-          const walkM = Math.round(distM * 1.25);
+          const walkM = roadWalkM(distM);
           return {
             name: station.name,
             hint: null as string | null,
@@ -1960,7 +2709,7 @@ export const Actions = {
       };
       const offline = () => {
         const stops = localNearby(args.lat, args.lon, args.radiusM).map((s) => {
-          const walkM = Math.round(s.distM * 1.25);
+          const walkM = roadWalkM(s.distM);
           return {
             name: s.name,
             lat: s.lat,
@@ -2036,17 +2785,16 @@ export const Actions = {
           seen.add(key);
           const distM = haversineM(args.lat, args.lon, lat, lon);
           if (distM > args.radiusM) continue;
-          // Centre-point stops keep the feed's own walk figures; ring
-          // stops get the same straight-line x1.25 estimate used
-          // elsewhere for walking distance.
-          const feedWalkM = pointIndex === 0 ? num(s.walk_m) : null;
-          const walkM = feedWalkM ?? Math.round(distM * 1.25);
+          // One honest basis everywhere: straight-line distance
+          // with the 1.25x road factor, centre and ring alike.
+          void pointIndex;
+          const walkM = roadWalkM(distM);
           stops.push({
             name,
             lat,
             lon,
             walkM,
-            walkMin: (pointIndex === 0 ? num(s.walk_min) : null) ?? walkMinFor(walkM),
+            walkMin: walkMinFor(walkM),
             routes: strArr(s.routes),
             routesCount: num(s.routes_count),
             distM,
@@ -2312,9 +3060,7 @@ export const Actions = {
             name: s.name,
             lat: s.lat,
             lon: s.lon,
-            interchangeLines: METRO_LINES
-              .filter((other) => other.id !== line.id && other.stations.some((o) => o.name === s.name))
-              .map((other) => other.id),
+            interchangeLines: metroInterchangeLines(s.name, line.id),
           })),
         })),
       };

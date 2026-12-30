@@ -10,6 +10,13 @@ import {
 import type { ActionMap as Actions } from "./standalone/actions";
 import { api, type ApiResponse } from "./api";
 import { shortStopName, shortStopNames, stopDisplayNames } from "./stop-names";
+import { metroSegmentGeometry } from "./metro-track";
+import {
+  applyElapsed, applyFix, createTracker, manualBoarded, manualGotDown,
+  manualNextStation, supportsVibration,
+  type FiredAlerts, type TrackLeg, type TrackPhase, type TrackerEvent,
+  type TrackerState,
+} from "./ride-tracking";
 import logoUrl from "./assets/logo.png";
 
 const FIELDS = {
@@ -97,6 +104,7 @@ function serviceNotice(
   lastMin: number | null,
   nowMin: number,
   boardLabel: string,
+  noun: string = "bus",
 ): { kind: ServiceNoticeKind; headline: string; detail: string } | null {
   if (firstMin === null) return null;
   const last = lastMin !== null && lastMin > firstMin ? lastMin : null;
@@ -111,7 +119,7 @@ function serviceNotice(
         return {
           kind: "ends-soon",
           headline: `Service ends in ${Math.max(1, Math.round(endsIn))} mins`,
-          detail: `Last bus ~${fmtClockMin(last)}${from}`,
+          detail: `Last ${noun} ~${fmtClockMin(last)}${from}`,
         };
       }
     }
@@ -123,7 +131,7 @@ function serviceNotice(
     return {
       kind: "starts-soon",
       headline: `Service starts in ${Math.max(1, Math.round(startsIn))} mins`,
-      detail: `First bus ~${fmtClockMin(firstMin)}${from}`,
+      detail: `First ${noun} ~${fmtClockMin(firstMin)}${from}`,
     };
   }
   if (nowMin < firstMin) {
@@ -132,38 +140,39 @@ function serviceNotice(
       return {
         kind: "ended",
         headline: "Service has ended for tonight",
-        detail: `Last bus was ~${fmtClockMin(last)}${from} · resumes ~${fmtClockMin(firstMin)}`,
+        detail: `Last ${noun} was ~${fmtClockMin(last)}${from} · resumes ~${fmtClockMin(firstMin)}`,
       };
     }
     return {
       kind: "starts",
       headline: `Service starts at ~${fmtClockMin(firstMin)}`,
-      detail: `First bus${from} · in about ${fmtDuration(Math.round(startsIn))}`,
+      detail: `First ${noun}${from} · in about ${fmtDuration(Math.round(startsIn))}`,
     };
   }
   if (last !== null && nowMin >= last) {
     return {
       kind: "ended",
       headline: "Service has ended for today",
-      detail: `Last bus was ~${fmtClockMin(last)}${from} · resumes tomorrow ~${fmtClockMin(firstMin)}`,
+      detail: `Last ${noun} was ~${fmtClockMin(last)}${from} · resumes tomorrow ~${fmtClockMin(firstMin)}`,
     };
   }
   return null;
 }
 
 function ServiceNotice({
-  firstMin, lastMin, boardLabel,
+  firstMin, lastMin, boardLabel, noun = "bus",
 }: {
   firstMin: number | null;
   lastMin: number | null;
   boardLabel: string;
+  noun?: string;
 }) {
   const [nowMin, setNowMin] = useState(istNowMin);
   useEffect(() => {
     const id = setInterval(() => setNowMin(istNowMin()), 30_000);
     return () => clearInterval(id);
   }, []);
-  const notice = serviceNotice(firstMin, lastMin, nowMin, boardLabel);
+  const notice = serviceNotice(firstMin, lastMin, nowMin, boardLabel, noun);
   if (!notice) return null;
   const Icon =
     notice.kind === "starts" || notice.kind === "starts-soon"
@@ -249,23 +258,83 @@ function MetroDots({ lines }: { lines: string[] }) {
   );
 }
 
+/* A walk leg is never folded into a generic "1 change · N min
+   walking" total: wherever one appears — card header, directions,
+   station strip — it gets its own pill naming the time, distance
+   and where it leads ("~12 min walk · 878 m to Secunderabad West"),
+   so a long transfer trek is visible before the rider commits. */
+function fmtWalkDistance(m: number): string {
+  return m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`;
+}
+
+function walkDestination(
+  leg: Leg,
+  nextVehicle: Leg | null | undefined,
+  destinationName: string | null | undefined,
+  displayName: (name: string | null | undefined) => string | null | undefined,
+): string {
+  const raw = leg.walkTo
+    ?? (leg.walkRole === "egress" ? destinationName : null)
+    ?? nextVehicle?.board
+    ?? (leg.walkRole === "access" ? "your stop" : null)
+    ?? (leg.walkRole === "change" ? "the change stop" : null)
+    ?? destinationName
+    ?? "your destination";
+  const shown = displayName(raw) ?? raw;
+  // "Secunderabad West station" reads long in a pill; the metro leg
+  // right after it already says it is a station.
+  return shown.replace(/\s+station$/i, "");
+}
+
+function walkLegLabel(
+  leg: Leg,
+  nextVehicle: Leg | null | undefined,
+  destinationName: string | null | undefined,
+  displayName: (name: string | null | undefined) => string | null | undefined,
+): string {
+  const parts = [
+    leg.walkMin !== null ? `~${leg.walkMin} min walk` : "Walk",
+    leg.walkM !== null ? fmtWalkDistance(leg.walkM) : null,
+  ].filter(Boolean).join(" · ");
+  return `${parts} to ${walkDestination(leg, nextVehicle, destinationName, displayName)}`;
+}
+
+function WalkPill({ label, transfer }: { label: string; transfer?: boolean }) {
+  return (
+    <span
+      className={`tnum inline-flex max-w-full items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-extrabold leading-snug ring-1 ${
+        transfer
+          ? "bg-[var(--signal)]/15 text-[var(--signal)] ring-[var(--signal)]/55"
+          : "bg-white/10 text-[var(--text)] ring-white/25"
+      }`}
+    >
+      <Footprints size={14} strokeWidth={2.5} className="shrink-0" aria-hidden />
+      <span>{label}</span>
+    </span>
+  );
+}
+
 /* ---------------- Stop alerts ("notify me when my stop comes") ----------------
-   Live-location ride tracking: watchPosition follows the rider against
-   the leg's stop list and fires a get-ready alert one stop out (or
-   ~700 m out), a get-down alert at the stop, and a passed-stop warning
-   if the bus sails past. Alerts land four ways at once — a big in-app
-   banner, a chime, a spoken announcement, vibration, and a browser
-   notification where the platform allows one — because any single
-   channel can be muted, pocketed or unsupported. A wake lock keeps
-   the screen on while riding. Honest limit, stated in the panel:
-   a web page cannot track location once the app is closed, so alerts
-   run while the app stays open; the ride is persisted so a reload
-   mid-ride resumes tracking instead of losing the stop. */
+   Live-location ride tracking on the progress-based state machine in
+   ride-tracking.ts: position is projected onto the leg's ordered
+   stop list, currentStopIndex never goes backward, and a GPS
+   dropout across a stop fast-forwards ready/get-down/passed as
+   inferred when fixes return instead of freezing the card. Legs
+   advance on inferred movement (leaving the interchange corridor,
+   travelling along the next leg) with a subtle auto-advanced cue —
+   the Deboarded tap is an override, not a hard lock, so a missed
+   tap never kills later alerts. Walk legs are first-class and can
+   never show riding telemetry. Alerts land as a big in-app banner,
+   chime, spoken announcement, vibration where the platform has it
+   (iOS Safari does not — Ring + banner are the pocket channel
+   there, and the card says so), and a browser notification where
+   allowed. A wake lock keeps the screen on while riding; the ride
+   persists so a reload mid-ride resumes tracking. */
 
 interface RideStop { name: string; lat: number; lon: number }
 
 interface RideLeg {
-  kind?: "bus" | "metro";
+  kind: "bus" | "metro" | "walk";
   metroLine?: string | null;
   bus: string;
   towards: string | null;
@@ -280,6 +349,9 @@ interface RideLeg {
   nextBus: string | null;
   nextTowards: string | null;
   nextKind?: "bus" | "metro";
+  walkM?: number | null;
+  walkMin?: number | null;
+  walkRole?: string | null;
 }
 
 interface Ride {
@@ -292,8 +364,6 @@ interface Ride {
 
 type AlertLevel = "ready" | "getdown" | "passed";
 
-interface FiredAlerts { ready: boolean; getdown: boolean; passed: boolean }
-
 interface SavedRide {
   ride: Ride;
   legIndex: number;
@@ -304,17 +374,16 @@ interface SavedRide {
 }
 
 interface RideStatus {
-  phase: "locating" | "toBoard" | "waiting" | "riding" | "error";
+  phase: TrackPhase | "error";
   distBoard: number | null;
   distAlight: number | null;
-  /* Remaining distance along the route's stops, not straight-line —
-     the honest basis for the ETA. */
   routeDistAlight: number | null;
   stopsRemaining: number | null;
   nextStop: string | null;
   passedIndex: number | null;
   accuracy: number | null;
   speed: number | null;
+  etaMin: number | null;
   updatedAt: number | null;
   note: string | null;
 }
@@ -322,14 +391,19 @@ interface RideStatus {
 const RIDE_STORAGE_KEY = "hbn-ride-alerts-v1";
 const PREFS_STORAGE_KEY = "hbn-ride-alert-prefs-v1";
 
-function haversineM(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const rad = Math.PI / 180;
-  const dLat = (lat2 - lat1) * rad;
-  const dLon = (lon2 - lon1) * rad;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
-  return 6_371_000 * 2 * Math.asin(Math.min(1, Math.sqrt(a)));
+function toTrackLeg(leg: RideLeg): TrackLeg {
+  return {
+    kind: leg.kind,
+    boardName: leg.board,
+    alightName: leg.alight,
+    boardLat: leg.boardLat,
+    boardLon: leg.boardLon,
+    alightLat: leg.alightLat,
+    alightLon: leg.alightLon,
+    path: leg.path,
+    walkM: leg.walkM ?? null,
+    walkMin: leg.walkMin ?? null,
+  };
 }
 
 function fmtDistance(m: number | null): string {
@@ -340,7 +414,9 @@ function fmtDistance(m: number | null): string {
 
 /* Ring = sound + spoken announcements, Alert = vibration. As in the
    design, Ring starts on (bright green) and Alert starts off (dark
-   green); the colour always shows the toggle's actual state. */
+   green); the colour always shows the toggle's actual state. On
+   iPhone Safari there is no vibration API at all, so Alert is
+   honestly shown as "No buzz" and Ring is the pocket channel. */
 function loadAlertPrefs(): { ring: boolean; alert: boolean } {
   try {
     const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
@@ -363,6 +439,7 @@ function loadSavedRide(): SavedRide | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SavedRide;
     if (!parsed.ride || !Array.isArray(parsed.ride.legs) || parsed.ride.legs.length === 0) return null;
+    if (!parsed.ride.legs.every((l) => l.kind === "bus" || l.kind === "metro" || l.kind === "walk")) return null;
     if (Date.now() - parsed.savedAt > 4 * 60 * 60 * 1000) return null;
     return parsed;
   } catch {
@@ -414,7 +491,7 @@ function playAlertChime(level: AlertLevel) {
       osc.start(start);
       osc.stop(start + 0.4);
     });
-  } catch { /* sound is best-effort; banner + vibration still fire */ }
+  } catch { /* sound is best-effort; banner still fires */ }
 }
 
 function speakAlert(text: string) {
@@ -430,7 +507,7 @@ function speakAlert(text: string) {
 
 function vibrateAlert(level: AlertLevel) {
   try {
-    if (!("vibrate" in navigator)) return;
+    if (!supportsVibration(navigator)) return;
     navigator.vibrate(
       level === "getdown" ? [250, 120, 250, 120, 450]
       : level === "passed" ? [400, 150, 400]
@@ -460,60 +537,61 @@ function RideAlertsPanel({
   onClose: () => void;
 }) {
   const restored = initial && initial.ride.id === ride.id ? initial : null;
-  const [legIndex, setLegIndex] = useState(restored?.legIndex ?? 0);
-  const [fired, setFired] = useState<FiredAlerts>(
-    restored?.fired ?? { ready: false, getdown: false, passed: false },
-  );
+  const canVibrate = supportsVibration(navigator);
+  const trackLegsRef = useRef<TrackLeg[]>(ride.legs.map(toTrackLeg));
+  const trackerRef = useRef<TrackerState>(createTracker(trackLegsRef.current, {
+    mode: ride.mode,
+    legIndex: restored?.legIndex ?? 0,
+    currentStopIndex: restored?.passedIndex ?? 0,
+    riding: restored?.riding,
+    fired: restored?.fired,
+  }));
+  const [legIndex, setLegIndex] = useState(trackerRef.current.legIndex);
+  const [fired, setFired] = useState<FiredAlerts>(trackerRef.current.fired);
   const [status, setStatus] = useState<RideStatus>({
-    phase: "locating", distBoard: null, distAlight: null, routeDistAlight: null,
-    stopsRemaining: null,
-    nextStop: null, passedIndex: restored?.passedIndex ?? null, accuracy: null,
-    speed: null, updatedAt: null, note: null,
+    phase: trackerRef.current.phase, distBoard: null, distAlight: null,
+    routeDistAlight: null, stopsRemaining: trackerRef.current.stopsRemaining,
+    nextStop: null, passedIndex: trackerRef.current.currentStopIndex,
+    accuracy: null, speed: null, etaMin: null, updatedAt: null, note: null,
   });
   const [banner, setBanner] = useState<
     { level: AlertLevel; title: string; body: string } | null
   >(null);
   const [finished, setFinished] = useState(false);
-  const [prefs, setPrefs] = useState(loadAlertPrefs);
+  const [prefs, setPrefs] = useState(() => {
+    const loaded = loadAlertPrefs();
+    return canVibrate ? loaded : { ...loaded, alert: false };
+  });
+  const [autoNote, setAutoNote] = useState<string | null>(null);
+  const [testNote, setTestNote] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
 
-  const legIndexRef = useRef(legIndex);
-  const passedRef = useRef<number | null>(restored?.passedIndex ?? null);
-  const ridingRef = useRef(restored?.riding ?? ride.mode === "onBus");
-  const wasNearBoardRef = useRef(false);
-  const firedRef = useRef<FiredAlerts>(fired);
-  const minDistAlightRef = useRef(Number.POSITIVE_INFINITY);
-  const firstFixRef = useRef(true);
   const prefsRef = useRef(prefs);
   const lastPersistRef = useRef(0);
-  /* Smoothed ground speed for the pace line: raw GPS speed jitters
-     (and is null at a standstill on iOS), so it is averaged and, when
-     the device reports none, derived from movement between fixes. */
-  const smoothedSpeedRef = useRef<number | null>(null);
-  const speedAnchorRef = useRef<{ lat: number; lon: number; t: number } | null>(null);
+  const errorRef = useRef<string | null>(null);
 
   const leg = ride.legs[Math.min(legIndex, ride.legs.length - 1)] ?? ride.legs[0]!;
-  const isChange = leg.nextBus !== null;
+  const isWalk = leg.kind === "walk";
+  const isChange = !isWalk && leg.nextBus !== null;
 
   useEffect(() => { prefsRef.current = prefs; }, [prefs]);
 
   function persist() {
     try {
+      const t = trackerRef.current;
       const saved: SavedRide = {
         ride,
-        legIndex: legIndexRef.current,
-        passedIndex: passedRef.current,
-        riding: ridingRef.current,
-        fired: firedRef.current,
+        legIndex: t.legIndex,
+        passedIndex: t.currentStopIndex,
+        riding: t.riding,
+        fired: t.fired,
         savedAt: Date.now(),
       };
       window.localStorage.setItem(RIDE_STORAGE_KEY, JSON.stringify(saved));
     } catch { /* resume-after-reload is best-effort */ }
   }
 
-  function fireAlert(level: AlertLevel, forLeg: RideLeg, nextStopIsYours: boolean) {
-    // Banner/notification show the short display name; the spoken
-    // announcement below keeps the full timetable name.
+  function fireAlert(level: AlertLevel, forLeg: RideLeg, nextStopIsYours: boolean, inferred: boolean) {
     const changeText = forLeg.nextBus
       ? forLeg.nextKind === "metro"
         ? ` Then take the ${forLeg.nextBus}${forLeg.nextTowards ? ` towards ${shortStopName(forLeg.nextTowards)}` : ""}.`
@@ -531,12 +609,13 @@ function RideAlertsPanel({
       : level === "passed" ? `You may have passed ${shortStopName(forLeg.alight)}`
       : nextStopIsYours ? (isMetroLeg ? "Next station is yours" : "Next stop is yours")
       : isMetroLeg ? "Your station is coming up" : "Your stop is coming up";
+    const caughtUp = inferred ? " GPS was away — caught up from your position." : "";
     const body =
-      level === "getdown"
+      (level === "getdown"
         ? `This is your ${isMetroLeg ? "station" : "stop"} on ${vehicleText}.${changeText}`
         : level === "passed"
           ? `Get down at the next ${isMetroLeg ? "station" : "stop"} and walk back, or replan from there.`
-          : `Get ready to get down at ${shortStopName(forLeg.alight)} on ${vehicleText}.${changeText}`;
+          : `Get ready to get down at ${shortStopName(forLeg.alight)} on ${vehicleText}.${changeText}`) + caughtUp;
     const voice =
       level === "getdown"
         ? `Get down now at ${forLeg.alight}.${changeVoice}`
@@ -554,173 +633,101 @@ function RideAlertsPanel({
     notifyAlert(title, body);
   }
 
-  /* Live tracking. The handler reads refs so the watch is set up once
-     per ride and survives leg changes without re-subscribing. */
+  /* Surface tracker events: alerts banner+ring, auto-advance is a
+     subtle cue (card line + soft voice), later alerts stay armed. */
+  function handleEvents(events: TrackerEvent[]) {
+    for (const event of events) {
+      const eventLeg = ride.legs[event.legIndex] ?? leg;
+      if (event.type === "ready" || event.type === "getdown" || event.type === "passed") {
+        const t = trackerRef.current;
+        fireAlert(
+          event.type, eventLeg,
+          t.stopsRemaining !== null && t.stopsRemaining <= 1,
+          event.inferred ?? false,
+        );
+      } else if (event.type === "auto-advanced") {
+        setBanner(null);
+        if (prefsRef.current.ring && event.pastName) {
+          const next = ride.legs[event.legIndex];
+          speakAlert(
+            `Auto-advanced past ${event.pastName}.` +
+            (next && next.kind !== "walk"
+              ? ` Alerts for ${next.alight} are on.`
+              : ""),
+          );
+        }
+      } else if (event.type === "walk-arrived") {
+        const next = ride.legs[event.legIndex];
+        if (prefsRef.current.ring && next && next.kind !== "walk") {
+          speakAlert(next.kind === "metro"
+              ? `You're at ${next.board ?? "the station"}. Board the ${metroLineName(next.metroLine)} metro${next.towards ? ` towards ${next.towards}` : ""}. I'll alert you before ${next.alight}.`
+              : `You're at ${next.board ?? "the stop"}. Wait for the ${next.bus}${next.towards ? ` towards ${next.towards}` : ""}. I'll alert you before ${next.alight}.`);
+        }
+      }
+    }
+  }
+
+  function syncFromTracker(events: TrackerEvent[], accuracy: number | null, updatedAt: number | null) {
+    const t = trackerRef.current;
+    setLegIndex(t.legIndex);
+    setFired({ ...t.fired });
+    setAutoNote(t.autoNote);
+    if (t.finished) {
+      clearSavedRide();
+      setFinished(true);
+    }
+    setStatus({
+      phase: errorRef.current ? "error" : t.phase,
+      distBoard: t.distBoard,
+      distAlight: t.distAlight,
+      routeDistAlight: t.routeDistAlight,
+      stopsRemaining: t.stopsRemaining,
+      nextStop: t.nextStop,
+      passedIndex: t.currentStopIndex,
+      accuracy,
+      speed: t.speedEma,
+      etaMin: t.etaMin,
+      updatedAt,
+      note: errorRef.current ?? t.note,
+    });
+    handleEvents(events);
+    if (Date.now() - lastPersistRef.current > 5000) {
+      lastPersistRef.current = Date.now();
+      persist();
+    }
+  }
+
+  /* Live tracking: every fix goes through the progress-based
+     tracker, which projects onto the stop list and fast-forwards
+     after dropouts. */
   useEffect(() => {
     if (finished) return;
     if (!("geolocation" in navigator)) {
-      setStatus((s) => ({
-        ...s, phase: "error",
-        note: "This device doesn't share location here, so stop alerts can't track you.",
-      }));
+      errorRef.current = "This device doesn't share location here, so stop alerts can't track you.";
+      syncFromTracker([], null, null);
       return;
     }
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        const currentLeg = ride.legs[legIndexRef.current];
-        if (!currentLeg) return;
-        const { latitude: lat, longitude: lon, accuracy, speed } = pos.coords;
-        const path = currentLeg.path;
-        const last = path.length - 1;
-        const distAlight = haversineM(lat, lon, currentLeg.alightLat, currentLeg.alightLon);
-        const distBoard =
-          currentLeg.boardLat !== null && currentLeg.boardLon !== null
-            ? haversineM(lat, lon, currentLeg.boardLat, currentLeg.boardLon)
-            : null;
-
-        /* Ground speed, smoothed so the pill doesn't jitter. Prefer
-           the device-reported speed; when it reports none (typical
-           at a standstill), derive it from movement over a >=4 s
-           baseline so GPS wander doesn't read as motion. */
-        const fixNow = Date.now();
-        let rawSpeed: number | null =
-          speed !== null && speed >= 0 ? speed : null;
-        const anchor = speedAnchorRef.current;
-        if (!anchor) {
-          speedAnchorRef.current = { lat, lon, t: fixNow };
-        } else if (fixNow - anchor.t >= 4000) {
-          if (rawSpeed === null) {
-            const moved = haversineM(anchor.lat, anchor.lon, lat, lon);
-            rawSpeed = moved < 8 ? 0 : moved / ((fixNow - anchor.t) / 1000);
-          }
-          speedAnchorRef.current = { lat, lon, t: fixNow };
-        }
-        if (rawSpeed !== null) {
-          const prev = smoothedSpeedRef.current;
-          const next = prev === null ? rawSpeed : prev + (rawSpeed - prev) * 0.45;
-          smoothedSpeedRef.current = next < 0.3 ? 0 : next;
-        }
-
-        let nearest = 0;
-        let nearestDist = Number.POSITIVE_INFINITY;
-        path.forEach((stop, i) => {
-          const d = haversineM(lat, lon, stop.lat, stop.lon);
-          if (d < nearestDist) { nearestDist = d; nearest = i; }
+        errorRef.current = null;
+        const events = applyFix(trackerRef.current, trackLegsRef.current, {
+          lat: pos.coords.latitude,
+          lon: pos.coords.longitude,
+          accuracy: pos.coords.accuracy ?? null,
+          speed: pos.coords.speed ?? null,
+          t: Date.now(),
         });
-
-        if (firstFixRef.current) {
-          firstFixRef.current = false;
-          if (ride.mode === "onBus" || distBoard === null) {
-            ridingRef.current = true;
-            if (passedRef.current === null) {
-              passedRef.current = nearestDist < 300 ? nearest : Math.max(0, nearest - 1);
-            }
-          } else if (distBoard < 400) {
-            wasNearBoardRef.current = true;
-            if (passedRef.current === null) passedRef.current = 0;
-          } else if (nearest >= 1 && nearestDist < 350 && distBoard > 600) {
-            // Alerts started mid-ride: already past the boarding stop.
-            ridingRef.current = true;
-            if (passedRef.current === null) passedRef.current = nearest;
-          } else if (passedRef.current === null) {
-            passedRef.current = 0;
-          }
-        }
-
-        if (distBoard !== null && distBoard < 400) wasNearBoardRef.current = true;
-        if (!ridingRef.current) {
-          if (wasNearBoardRef.current && distBoard !== null && distBoard > 450) {
-            ridingRef.current = true;
-          } else if (nearest >= 1 && nearestDist < 250 && (distBoard === null || distBoard > 800)) {
-            ridingRef.current = true;
-            passedRef.current = Math.max(passedRef.current ?? 0, nearest);
-          }
-        }
-
-        if (ridingRef.current) {
-          // A stop counts as passed once the bus comes within ~190 m
-          // of it; stops-remaining is measured from the furthest one.
-          path.forEach((stop, i) => {
-            if (i > (passedRef.current ?? 0) &&
-                haversineM(lat, lon, stop.lat, stop.lon) < 190) {
-              passedRef.current = i;
-            }
-          });
-          minDistAlightRef.current = Math.min(minDistAlightRef.current, distAlight);
-
-          const effectiveDist = Math.max(0, distAlight - (accuracy ?? 0) * 0.4);
-          const passed = passedRef.current ?? 0;
-          const nextStopIsYours = last >= 1 && passed >= last - 1;
-          const movedFromBoard = distBoard === null || distBoard > 150;
-
-          if (!firedRef.current.passed &&
-              distAlight > 550 &&
-              minDistAlightRef.current < 480 &&
-              distAlight > minDistAlightRef.current + 220 &&
-              speed !== null && speed > 3) {
-            firedRef.current = { ...firedRef.current, passed: true, getdown: true };
-            setFired(firedRef.current);
-            fireAlert("passed", currentLeg, false);
-          } else if (!firedRef.current.getdown && effectiveDist <= 260 && movedFromBoard) {
-            firedRef.current = { ...firedRef.current, getdown: true, ready: true };
-            setFired(firedRef.current);
-            fireAlert("getdown", currentLeg, true);
-          } else if (!firedRef.current.ready && movedFromBoard &&
-                     ((last >= 2 && passed >= last - 1) || effectiveDist <= 700)) {
-            firedRef.current = { ...firedRef.current, ready: true };
-            setFired(firedRef.current);
-            fireAlert("ready", currentLeg, nextStopIsYours);
-          }
-        }
-
-        const passed = passedRef.current;
-
-        /* Distance still to travel along the route: to the next stop,
-           then stop-to-stop to the alighting stop. Clamped against
-           the straight-line distance so an off-route fix can't make
-           the ETA absurd. */
-        let routeDistAlight = distAlight;
-        const nextStopCoord =
-          passed !== null && passed < last ? path[passed + 1] : undefined;
-        if (passed !== null && nextStopCoord) {
-          let remaining = haversineM(lat, lon, nextStopCoord.lat, nextStopCoord.lon);
-          for (let i = passed + 1; i < last; i += 1) {
-            const a = path[i];
-            const b = path[i + 1];
-            if (a && b) remaining += haversineM(a.lat, a.lon, b.lat, b.lon);
-          }
-          routeDistAlight = Math.min(
-            Math.max(remaining, distAlight),
-            distAlight * 2.2 + 600,
-          );
-        }
-
-        setStatus({
-          phase: ridingRef.current
-            ? "riding"
-            : distBoard !== null && distBoard < 400 ? "waiting" : "toBoard",
-          distBoard,
-          distAlight,
-          routeDistAlight,
-          stopsRemaining: last >= 1 && passed !== null ? Math.max(0, last - passed) : null,
-          nextStop: passed !== null && passed < last ? (path[passed + 1]?.name ?? null) : null,
-          passedIndex: passed,
-          accuracy: accuracy ?? null,
-          speed: smoothedSpeedRef.current,
-          updatedAt: Date.now(),
-          note: null,
-        });
-        if (Date.now() - lastPersistRef.current > 5000) {
-          lastPersistRef.current = Date.now();
-          persist();
-        }
+        syncFromTracker(events, pos.coords.accuracy ?? null, Date.now());
       },
       (err) => {
+        errorRef.current = err.code === 1
+          ? "Location permission is off, so alerts can't track your stop. Allow location for this app, then start alerts again."
+          : null;
         setStatus((s) => ({
           ...s,
           phase: err.code === 1 ? "error" : s.phase,
           note: err.code === 1
-            ? "Location permission is off, so alerts can't track your stop. Allow location for this app, then start alerts again."
+            ? errorRef.current
             : "GPS signal is weak right now — still trying. Alerts may land a little late.",
         }));
       },
@@ -773,10 +780,20 @@ function RideAlertsPanel({
     return undefined;
   }, [banner]);
 
+  /* Elapsed-time fallback tick: during a GPS blackout the tracker
+     estimates progress from time so the card nudges forward. */
   useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), 5000);
+    const t = window.setInterval(() => {
+      setNow(Date.now());
+      if (finished) return;
+      const events = applyElapsed(trackerRef.current, trackLegsRef.current, Date.now());
+      if (events.length > 0 || trackerRef.current.note) {
+        syncFromTracker(events, null, trackerRef.current.lastFixAt);
+      }
+    }, 5000);
     return () => window.clearInterval(t);
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [finished]);
 
   function savePrefs(next: { ring: boolean; alert: boolean }) {
     setPrefs(next);
@@ -796,8 +813,13 @@ function RideAlertsPanel({
     }
   }
 
-  /* Alert toggle: vibration. Turning it on buzzes once as proof. */
+  /* Alert toggle: vibration where the platform has it. On iPhone
+     Safari there is none — say so instead of pretending. */
   function toggleAlert() {
+    if (!canVibrate) {
+      setTestNote("iPhone Safari can't buzz — Ring sound + voice and this banner are your pocket alert. Keep the silent switch off and test the ring before you board.");
+      return;
+    }
     const next = { ...prefs, alert: !prefs.alert };
     savePrefs(next);
     if (next.alert) {
@@ -805,76 +827,39 @@ function RideAlertsPanel({
     }
   }
 
+  /* One-tap test before boarding: hear exactly what the stop alert
+     sounds like, so a silent switch is discovered now, not at the
+     interchange. */
+  function testRing() {
+    unlockAlertAudio();
+    playAlertChime("getdown");
+    speakAlert("Ring test. This is how your stop alert will sound. Keep the silent switch off.");
+    setTestNote(prefs.ring
+      ? "Heard that? That's your pocket alert — sound, voice and this banner."
+      : "Heard that? Ring is off right now — turn it on so your stop can reach you.");
+  }
+
   function markOnBus() {
-    ridingRef.current = true;
-    if (passedRef.current === null) passedRef.current = 0;
-    setStatus((s) => ({ ...s, phase: "riding" }));
+    manualBoarded(trackerRef.current, trackLegsRef.current, Date.now());
+    syncFromTracker([], status.accuracy, status.updatedAt);
     persist();
   }
 
+  /* Deboarded / I'm there: manual override that advances the leg.
+     Missing it is fine — movement auto-advances instead. */
   function gotDown() {
     setBanner(null);
-    if (legIndexRef.current < ride.legs.length - 1) {
-      legIndexRef.current += 1;
-      setLegIndex(legIndexRef.current);
-      passedRef.current = 0;
-      ridingRef.current = false;
-      wasNearBoardRef.current = true;
-      firedRef.current = { ready: false, getdown: false, passed: false };
-      setFired(firedRef.current);
-      minDistAlightRef.current = Number.POSITIVE_INFINITY;
-      const nextLeg = ride.legs[legIndexRef.current];
-      smoothedSpeedRef.current = null;
-      speedAnchorRef.current = null;
-      setStatus((s) => ({
-        ...s, phase: "waiting", distAlight: null, routeDistAlight: null,
-        speed: null, stopsRemaining: null,
-        nextStop: null, passedIndex: 0,
-        note: nextLeg
-          ? nextLeg.kind === "metro"
-            ? `Now take the ${metroLineName(nextLeg.metroLine)} metro at ${nextLeg.board ? shortStopName(nextLeg.board) : "the interchange"} station.`
-            : `Now wait for the ${nextLeg.bus} at ${nextLeg.board ? shortStopName(nextLeg.board) : "the change stop"}.`
-          : null,
-      }));
-      if (prefs.ring && nextLeg) {
-        speakAlert(nextLeg.kind === "metro"
-          ? `Now take the ${metroLineName(nextLeg.metroLine)} metro${nextLeg.towards ? ` towards ${nextLeg.towards}` : ""}. I'll alert you before ${nextLeg.alight}.`
-          : `Now wait for the ${nextLeg.bus}${nextLeg.towards ? ` towards ${nextLeg.towards}` : ""}. I'll alert you before ${nextLeg.alight}.`);
-      }
-      persist();
-    } else {
-      clearSavedRide();
-      setFinished(true);
-    }
+    trackerRef.current.autoNote = null;
+    const events = manualGotDown(trackerRef.current, trackLegsRef.current, Date.now());
+    syncFromTracker(events, status.accuracy, status.updatedAt);
+    persist();
   }
 
   /* Metro GPS drops out between stations, so the rider can advance
-     the station count by hand; the last known station is kept
-     honestly and never faked forward on its own. */
+     the station count by hand; elapsed estimation also nudges it. */
   function advanceStation() {
-    const currentLeg = ride.legs[legIndexRef.current];
-    if (!currentLeg) return;
-    const last = currentLeg.path.length - 1;
-    const next = Math.min(last, (passedRef.current ?? 0) + 1);
-    passedRef.current = next;
-    ridingRef.current = true;
-    setStatus((s) => ({
-      ...s,
-      phase: "riding",
-      stopsRemaining: Math.max(0, last - next),
-      nextStop: next < last ? (currentLeg.path[next + 1]?.name ?? null) : null,
-      passedIndex: next,
-      note: null,
-    }));
-    if (next >= last && !firedRef.current.getdown) {
-      firedRef.current = { ...firedRef.current, getdown: true, ready: true };
-      setFired(firedRef.current);
-      fireAlert("getdown", currentLeg, true);
-    } else if (next >= last - 1 && !firedRef.current.ready) {
-      firedRef.current = { ...firedRef.current, ready: true };
-      setFired(firedRef.current);
-      fireAlert("ready", currentLeg, true);
-    }
+    const events = manualNextStation(trackerRef.current, trackLegsRef.current, Date.now());
+    syncFromTracker(events, status.accuracy, status.updatedAt);
     persist();
   }
 
@@ -895,14 +880,16 @@ function RideAlertsPanel({
           <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white">
             <Check size={15} strokeWidth={3} aria-hidden />
           </span>
-          <span className="truncate">You're off at {shortStopName(leg.alight)}</span>
+          <span className="truncate">
+            {isWalk ? `You've arrived at ${shortStopName(leg.alight)}` : `You're off at ${shortStopName(leg.alight)}`}
+          </span>
         </p>
         <p className="mt-1.5 text-[13px] text-white/60">Stop alerts are off. Have a good one.</p>
         <button
           type="button"
           aria-label="Dismiss stop alerts"
           onClick={onClose}
-          className="font-display mt-3 rounded-[10px] bg-[var(--accent)] px-5 py-2 text-[15px] font-extrabold text-white transition-transform active:scale-95"
+          className="font-display mt-3 rounded-[10px] bg-[var(--accent)] min-h-12 px-6 py-2.5 text-base font-extrabold text-white transition-transform active:scale-95"
         >
           Done
         </button>
@@ -914,64 +901,37 @@ function RideAlertsPanel({
   const isMetro = leg.kind === "metro";
   const stopWord = isMetro ? "station" : "stop";
   const stopsWord = isMetro ? "stations" : "stops";
-  const riding = status.phase === "riding" || fired.ready || fired.getdown || fired.passed;
+  const riding = !isWalk && (status.phase === "riding" || fired.ready || fired.getdown || fired.passed);
   const stopsToGo =
     status.stopsRemaining ?? Math.max(0, leg.path.length - 1);
-
-  /* The pace line is always there — never a blank gap. Moving, it is
-     the ETA at the current (smoothed) pace with the live speed pill,
-     as designed. Stationary or just boarded, the ETA falls back to
-     the remaining route distance at a typical city-bus pace
-     (~15 km/h plus a short dwell per stop — the same basis as the
-     journey card's ride estimate, so the two agree) and the pill shows the
-     current speed, 0 km/h included. Before the first GPS fix the
-     remaining distance comes from the route's own stop spacing. */
-  const TYPICAL_PACE_MS = isMetro ? 8.9 : 4.17;
-  let pathRemainingM = 0;
-  const fromIndex = Math.min(status.passedIndex ?? 0, Math.max(0, leg.path.length - 1));
-  for (let i = fromIndex; i < leg.path.length - 1; i += 1) {
-    const a = leg.path[i];
-    const b = leg.path[i + 1];
-    if (a && b) pathRemainingM += haversineM(a.lat, a.lon, b.lat, b.lon);
-  }
-  const remainingM = riding
-    ? status.routeDistAlight ?? (pathRemainingM > 0 ? pathRemainingM : null)
-    : pathRemainingM > 0
-      ? pathRemainingM
-      : status.routeDistAlight;
-  const moving = status.speed !== null && status.speed >= 2.5;
-  const effectivePaceMs = moving
-    ? Math.min(status.speed ?? TYPICAL_PACE_MS, isMetro ? 22 : 10) * 0.75 + TYPICAL_PACE_MS * 0.25
-    : TYPICAL_PACE_MS;
-  const etaMin =
-    remainingM !== null && remainingM > 0
-      ? Math.max(
-          1,
-          Math.round(remainingM / effectivePaceMs / 60 + stopsToGo * (isMetro ? 0.35 : moving ? 0.15 : 0.3)),
-        )
-      : null;
+  const etaMin = status.etaMin;
   const etaLabel =
     etaMin === null
       ? null
       : etaMin >= 90
         ? `~${Math.floor(etaMin / 60)}h ${etaMin % 60}m`
         : `~${etaMin} ${etaMin === 1 ? "min" : "mins"}`;
+  const moving = status.speed !== null && status.speed >= 2.5;
   const speedKmh =
     status.speed !== null ? Math.round(status.speed * 3.6) : null;
+  const walkProgress = isWalk && leg.walkM
+    ? Math.min(100, Math.max(0, (1 - (status.routeDistAlight ?? leg.walkM) / leg.walkM) * 100))
+    : null;
 
-  /* The live navigator, as designed: one small thin-outlined card at
-     the top of a pitch black screen — roughly the top third, compact
-     type and buttons — so most OLED pixels stay off while the screen
+  /* The live navigator: one small thin-outlined card anchored to the
+     bottom of a pitch black screen, in thumb reach one-handed on a
+     big phone in a crowded bus — compact type, but big tap targets.
+     Black above it, so most OLED pixels stay off while the screen
      is kept awake for the ride. */
   return (
     <>
       {banner && (
         <div
           role="alert"
-          className="top-safe-offset-3 fixed inset-x-0 z-50 flex justify-center px-4"
+          className="fixed inset-x-0 bottom-0 z-50 flex justify-center px-4 pb-safe"
         >
           <div
-            className={`rise-in w-full max-w-xl rounded-[22px] p-4 ring-2 ${
+            className={`rise-in mb-4 w-full max-w-xl rounded-[22px] p-4 ring-2 ${
               banner.level === "passed"
                 ? "bg-[var(--danger)] text-white ring-white/40"
                 : "alert-pulse bg-[var(--signal)] text-[var(--on-signal)] ring-black"
@@ -988,7 +948,7 @@ function RideAlertsPanel({
                   type="button"
                   aria-label={isChange ? "I got down, track my next leg" : "I got down, stop alerts"}
                   onClick={gotDown}
-                  className="font-display flex-1 rounded-[14px] bg-black py-3 font-black text-white transition-transform active:scale-95"
+                  className="font-display flex-1 min-h-14 rounded-[14px] bg-black py-3.5 font-black text-white transition-transform active:scale-95"
                 >
                   {isChange ? (leg.nextKind === "metro" ? "Deboarded — change" : "Deboarded — next bus") : "Deboarded"}
                 </button>
@@ -997,7 +957,7 @@ function RideAlertsPanel({
                 type="button"
                 aria-label="Dismiss this alert"
                 onClick={() => setBanner(null)}
-                className={`font-display flex-1 rounded-[14px] py-3 font-black transition-transform active:scale-95 ${
+                className={`font-display flex-1 min-h-14 rounded-[14px] py-3.5 font-black transition-transform active:scale-95 ${
                   banner.level === "ready"
                     ? "bg-black text-white"
                     : "bg-black/15"
@@ -1022,12 +982,25 @@ function RideAlertsPanel({
         }`}
       >
         <div className="flex items-center gap-2.5">
-          {isMetro ? <MetroBadge line={leg.metroLine ?? null} /> : <RouteBadge route={leg.bus} />}
+          {isWalk ? (
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-[var(--signal)] text-[var(--on-signal)]">
+              <Footprints size={18} strokeWidth={2.5} aria-hidden />
+            </span>
+          ) : isMetro ? <MetroBadge line={leg.metroLine ?? null} /> : <RouteBadge route={leg.bus} />}
           <div className="min-w-0">
-            <p className="font-display truncate text-[15px] font-bold tracking-tight text-white" title={leg.towards ?? leg.alight}>
-              Towards {shortStopName(leg.towards ?? leg.alight)}
+            <p className="font-display truncate text-[15px] font-bold tracking-tight text-white" title={isWalk ? leg.alight : leg.towards ?? leg.alight}>
+              {isWalk
+                ? `Walk to ${shortStopName(leg.alight).replace(/\s+station$/i, "")}`
+                : `Towards ${shortStopName(leg.towards ?? leg.alight)}`}
             </p>
-            {leg.alsoRoutes.length > 1 && (
+            {isWalk ? (
+              <p className="tnum truncate text-xs text-white/55">
+                {leg.walkM
+                  ? `~${leg.walkMin ?? "?"} min · ${fmtWalkDistance(leg.walkM)} on foot`
+                  : `~${leg.walkMin ?? 4} min platform change`}
+                {leg.nextBus ? ` · then ${leg.nextBus}` : ""}
+              </p>
+            ) : leg.alsoRoutes.length > 1 && (
               <p className="truncate text-xs text-white/55">
                 any of {leg.alsoRoutes.join(", ")}
               </p>
@@ -1038,10 +1011,12 @@ function RideAlertsPanel({
         <div aria-live="polite">
           <div className="mt-3 flex items-end justify-between gap-2">
             <p className="font-display min-w-0 truncate text-[1.15rem] font-extrabold leading-snug tracking-tight text-white" title={leg.board ?? undefined}>
-              {status.phase === "error" && !isMetro ? (
+              {status.phase === "error" && !isMetro && !isWalk ? (
                 <>Alerts can't <span className="text-[var(--signal)]">track you</span></>
               ) : status.phase === "error" && isMetro ? (
                 <>Manual <span className="text-[var(--signal)]">station tracking</span></>
+              ) : isWalk ? (
+                <><span className="text-[var(--signal)]">Walk</span> to {shortStopName(leg.alight).replace(/\s+station$/i, "")}</>
               ) : status.phase === "locating" ? (
                 <>Finding your <span className="text-[var(--signal)]">location…</span></>
               ) : fired.passed ? (
@@ -1063,12 +1038,12 @@ function RideAlertsPanel({
                 </>
               )}
             </p>
-            {riding && status.distAlight !== null && (
+            {(riding || isWalk) && status.distAlight !== null && (
               <p className="tnum shrink-0 pb-0.5 text-xs font-semibold text-white/85">
                 {fmtDistance(status.distAlight)} away
               </p>
             )}
-            {!riding && status.distBoard !== null && status.distBoard >= 80 &&
+            {!riding && !isWalk && status.distBoard !== null && status.distBoard >= 80 &&
               (status.phase === "toBoard" || status.phase === "waiting") && (
               <p className="tnum shrink-0 pb-0.5 text-xs font-semibold text-white/85">
                 {fmtDistance(status.distBoard)} away
@@ -1076,36 +1051,43 @@ function RideAlertsPanel({
             )}
           </div>
 
-          {leg.path.length > 1 && (
+          {(leg.path.length > 1 || walkProgress !== null) && (
             <div
               className="mt-1.5 h-[3px] overflow-hidden rounded-full bg-white/20"
               role="progressbar"
               aria-label="Journey progress"
               aria-valuemin={0}
-              aria-valuemax={leg.path.length - 1}
-              aria-valuenow={Math.min(status.passedIndex ?? 0, leg.path.length - 1)}
+              aria-valuemax={isWalk ? 100 : leg.path.length - 1}
+              aria-valuenow={isWalk ? Math.round(walkProgress ?? 0) : Math.min(status.passedIndex ?? 0, leg.path.length - 1)}
             >
               <div
                 className={`h-full rounded-full transition-[width] duration-700 ${
                   fired.passed ? "bg-[var(--danger)]" : "bg-[var(--accent)]"
                 }`}
                 style={{
-                  width: `${Math.min(100, ((status.passedIndex ?? 0) / (leg.path.length - 1)) * 100)}%`,
+                  width: isWalk
+                    ? `${walkProgress ?? 0}%`
+                    : `${Math.min(100, ((status.passedIndex ?? 0) / (leg.path.length - 1)) * 100)}%`,
                 }}
               />
             </div>
           )}
 
-          {/* One compact line under the bar; pace/GPS sit in the left
-              column beside Ring/Alert, as in the design. */}
           <div className="mt-2 text-[13px] leading-snug">
             {status.phase === "error" && isMetro ? (
               <p className="text-white/75">
-                GPS drops in the metro — tap Boarded, then Next station as you pass
+                GPS drops on the metro — tap Boarded, then Next station as you pass
                 each one. I'll warn you before <strong className="text-white" title={leg.alight}>{shortStopName(leg.alight)}</strong>.
               </p>
             ) : status.phase === "error" || status.note ? (
               <p className="text-white/75">{status.note}</p>
+            ) : isWalk ? (
+              <p className="text-white/75">
+                {leg.nextBus
+                  ? <>Then {leg.nextKind === "metro" ? "board" : "wait for"} the <strong className="text-white">{leg.nextBus}</strong>
+                    {leg.nextTowards ? <> towards {shortStopName(leg.nextTowards)}</> : null} — alerts stay on.</>
+                  : <>Alerts finish when you arrive.</>}
+              </p>
             ) : !riding ? (
               <p className="text-white/75">
                 {isMetro ? (
@@ -1123,29 +1105,32 @@ function RideAlertsPanel({
               <p className="text-white/65">
                 Get down at <strong className="text-white" title={leg.alight}>{shortStopName(leg.alight)}</strong>
                 {status.nextStop && !fired.getdown && <> · next {stopWord} <span title={status.nextStop}>{shortStopName(status.nextStop)}</span></>}
-                {isChange && <> · then {leg.nextKind === "metro" ? "the " : "the "}{leg.nextBus}
+                {isChange && <> · then the {leg.nextBus}
                   {leg.nextTowards ? ` towards ${shortStopName(leg.nextTowards)}` : ""}</>}
               </p>
+            )}
+            {autoNote && (
+              <p className="mt-1 font-semibold text-[var(--teal)]">{autoNote} — alerts for the next leg are on.</p>
             )}
           </div>
         </div>
 
         {/* Pace/GPS and Boarded/Deboarded on the left; Ring and Alert
             stacked below each other on the right, as designed. Both
-            are toggles: bright green is on, dark green is off. Small
-            buttons keep the lit area — and battery use — down.
-            Spacing: the get-down message above, the ETA line and the
-            GPS line are evenly spaced — this grid's mt-2.5 matches
-            the left column's gap-2.5, so ETA sits no closer to GPS
-            than to the message. The button takes the same gap (no
-            extra margin), keeping the rhythm when GPS is absent. */}
+            are toggles: bright green is on, dark green is off. A walk
+            leg shows walk time/distance here — never riding speed. */}
         <div className="mt-2.5 grid grid-cols-[1.15fr_1fr] items-end gap-2">
           <div className="flex min-w-0 flex-col items-start gap-2.5 text-[13px] leading-snug">
-            {/* Always rendered: ETA + speed while riding (typical-pace
-                ETA and 0 km/h before the bus moves), ride estimate
-                while waiting — the space beside Ring is never blank. */}
             <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-white">
-              {riding && status.phase !== "error" ? (
+              {isWalk ? (
+                <span className="tnum">
+                  {etaLabel
+                    ? `${etaLabel} walk${status.routeDistAlight !== null ? ` · ${fmtWalkDistance(status.routeDistAlight)} to go` : ""}`
+                    : leg.walkM
+                      ? `~${leg.walkMin ?? "?"} mins walk · ${fmtWalkDistance(leg.walkM)}`
+                      : `~${leg.walkMin ?? 4} mins to the platform`}
+                </span>
+              ) : riding && status.phase !== "error" ? (
                 <>
                   <span className="tnum">
                     {etaLabel
@@ -1167,16 +1152,25 @@ function RideAlertsPanel({
             {status.accuracy !== null && status.phase !== "error" && (
               <p className={`tnum font-semibold ${stale ? "text-[var(--signal)]" : "text-[var(--teal)]"}`}>
                 {stale && isMetro
-                  ? "GPS lost in metro · last known station kept"
+                  ? "GPS lost on the metro · last known station kept"
                   : <>GPS ~{Math.round(status.accuracy)}m{stale ? " · hasn't updated — keep the app open" : ""}</>}
               </p>
             )}
-            {riding ? (
+            {isWalk ? (
+              <button
+                type="button"
+                aria-label={leg.nextBus ? `I'm there, track my next leg` : "Arrived, finish alerts"}
+                onClick={gotDown}
+                className="font-display flex w-full items-center justify-center gap-1.5 rounded-[10px] bg-[var(--accent)] min-h-14 px-3 py-3 text-base font-extrabold text-white transition-transform active:scale-95"
+              >
+                <Footprints size={15} aria-hidden /> {leg.nextBus ? "I'm there" : "Arrived"}
+              </button>
+            ) : riding ? (
               <button
                 type="button"
                 aria-label={isChange ? "Deboarded, track my next leg" : "Deboarded, finish alerts"}
                 onClick={gotDown}
-                className="font-display w-full rounded-[10px] bg-[var(--danger)] px-3 py-2 text-[15px] font-extrabold text-white transition-transform active:scale-95"
+                className="font-display w-full rounded-[10px] bg-[var(--danger)] min-h-14 px-3 py-3 text-base font-extrabold text-white transition-transform active:scale-95"
               >
                 Deboarded
               </button>
@@ -1185,7 +1179,7 @@ function RideAlertsPanel({
                 type="button"
                 aria-label="Stop alerts"
                 onClick={stopAlerts}
-                className="font-display w-full rounded-[10px] bg-[var(--danger)] px-3 py-2 text-[15px] font-extrabold text-white transition-transform active:scale-95"
+                className="font-display w-full rounded-[10px] bg-[var(--danger)] min-h-14 px-3 py-3 text-base font-extrabold text-white transition-transform active:scale-95"
               >
                 Stop alerts
               </button>
@@ -1194,7 +1188,7 @@ function RideAlertsPanel({
                 type="button"
                 aria-label={isMetro ? "I'm on the metro, start tracking my station" : "I'm on the bus, start tracking my stop"}
                 onClick={markOnBus}
-                className="font-display flex w-full items-center justify-center gap-1.5 rounded-[10px] bg-[var(--accent)] px-3 py-2 text-[15px] font-extrabold text-white transition-transform active:scale-95"
+                className="font-display flex w-full items-center justify-center gap-1.5 rounded-[10px] bg-[var(--accent)] min-h-14 px-3 py-3 text-base font-extrabold text-white transition-transform active:scale-95"
               >
                 {isMetro ? <TrainFront size={15} aria-hidden /> : <Bus size={15} aria-hidden />} Boarded
               </button>
@@ -1206,7 +1200,7 @@ function RideAlertsPanel({
               aria-pressed={prefs.ring}
               aria-label={`Ring — alert sound and voice ${prefs.ring ? "on" : "off"}, tap to turn ${prefs.ring ? "off" : "on"}`}
               onClick={toggleRing}
-              className={`font-display flex items-center justify-center gap-1.5 rounded-[10px] px-3 py-2 text-[15px] font-extrabold text-white transition-all active:scale-95 ${
+              className={`font-display flex items-center justify-center gap-1.5 rounded-[10px] min-h-14 px-3 py-3 text-base font-extrabold text-white transition-all active:scale-95 ${
                 prefs.ring
                   ? "bg-[var(--accent)]"
                   : "bg-[#06382a] ring-1 ring-[var(--teal)]/60"
@@ -1216,25 +1210,46 @@ function RideAlertsPanel({
             </button>
             <button
               type="button"
-              aria-pressed={prefs.alert}
-              aria-label={`Alert — vibration ${prefs.alert ? "on" : "off"}, tap to turn ${prefs.alert ? "off" : "on"}`}
+              aria-pressed={canVibrate ? prefs.alert : undefined}
+              aria-label={canVibrate
+                ? `Alert — vibration ${prefs.alert ? "on" : "off"}, tap to turn ${prefs.alert ? "off" : "on"}`
+                : "Alert — vibration is not available on iPhone Safari, tap for what to use instead"}
               onClick={toggleAlert}
-              className={`font-display flex items-center justify-center gap-1.5 rounded-[10px] px-3 py-2 text-[15px] font-extrabold text-white transition-all active:scale-95 ${
-                prefs.alert
+              className={`font-display flex items-center justify-center gap-1.5 rounded-[10px] min-h-14 px-3 py-3 text-base font-extrabold text-white transition-all active:scale-95 ${
+                canVibrate && prefs.alert
                   ? "bg-[var(--accent)]"
                   : "bg-[#06382a] ring-1 ring-[var(--teal)]/60"
-              }`}
+              } ${canVibrate ? "" : "opacity-70"}`}
             >
-              <Vibrate size={15} aria-hidden /> Alert
+              <Vibrate size={15} aria-hidden /> {canVibrate ? "Alert" : "No buzz"}
             </button>
           </div>
         </div>
+        {!riding && (
+          <button
+            type="button"
+            aria-label="Test ring before you board"
+            onClick={testRing}
+            className="font-display mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-[10px] min-h-12 px-3 py-2.5 text-[15px] font-extrabold text-white ring-1 ring-white/35 transition-transform active:scale-95"
+          >
+            <BellRing size={15} aria-hidden /> Test ring before you board
+          </button>
+        )}
+        {!canVibrate && (
+          <p className="mt-2 text-[12px] leading-snug text-white/60">
+            iPhone Safari can't buzz — Ring sound + voice and the banner are your
+            pocket alert. Keep the silent switch off.
+          </p>
+        )}
+        {testNote && (
+          <p className="mt-2 text-[12px] font-semibold leading-snug text-[var(--teal)]">{testNote}</p>
+        )}
         {isMetro && riding && !fired.getdown && (
           <button
             type="button"
             aria-label="Mark next station passed"
             onClick={advanceStation}
-            className="font-display mt-2.5 w-full rounded-[10px] px-3 py-2 text-[14px] font-extrabold text-white ring-1 ring-white/35 transition-transform active:scale-95"
+            className="font-display mt-2.5 w-full rounded-[10px] min-h-12 px-3 py-2.5 text-[15px] font-extrabold text-white ring-1 ring-white/35 transition-transform active:scale-95"
           >
             Next station →
           </button>
@@ -1358,37 +1373,44 @@ function PlaceField({
 
 /* ---------------- Journey result ---------------- */
 
-function LegRow({ leg, isFirstBus, alsoRoutes, display, nextLeg }: {
+function LegRow({ leg, isFirstBus, alsoRoutes, display, nextLeg, immediateNextLeg, destinationName }: {
   leg: Leg;
   isFirstBus: boolean;
   alsoRoutes?: string[];
   display?: Map<string, string>;
   nextLeg?: Leg | null;
+  immediateNextLeg?: Leg | null;
+  destinationName?: string | null;
 }) {
   const dn = (name: string | null | undefined) =>
     name ? (display?.get(name) ?? shortStopName(name)) : name;
   if (leg.kind === "walk") {
-    const roleText = leg.walkTo
-      ? `Walk to ${dn(leg.walkTo)}`
-      : leg.walkRole === "access" ? "Walk to your stop"
-      : leg.walkRole === "egress" ? "Walk the last stretch"
-      : leg.walkRole === "change" ? "Walk to the change stop"
-      : "Walk";
     return (
       <li className="relative flex gap-3.5 pb-6 pl-1">
-        <span className="z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--dim)] ring-1 ring-[var(--border)]">
+        <span className={`z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full ring-1 ${
+          leg.walkRole === "change"
+            ? "bg-[var(--signal)] text-[var(--on-signal)] ring-[var(--signal)]"
+            : "bg-[var(--ink)] text-[var(--dim)] ring-[var(--border)]"
+        }`}>
           <Footprints size={16} />
         </span>
-        <div className="min-w-0 pt-1.5">
-          <p className="font-medium text-[var(--text)]">
-            {roleText}
-            {leg.walkMin !== null && <span className="text-[var(--dim)]"> · {leg.walkMin} min</span>}
-            {leg.walkM !== null && <span className="text-[var(--dim)]"> · {leg.walkM >= 1000 ? `${(leg.walkM / 1000).toFixed(1)} km` : `${leg.walkM} m`}</span>}
-          </p>
+        <div className="min-w-0 pt-1">
+          <WalkPill
+            label={walkLegLabel(leg, nextLeg, destinationName, dn)}
+            transfer={leg.walkRole === "change"}
+          />
+          {leg.walkRole === "change" && leg.walkMin !== null && leg.walkMin >= 8 && (
+            <p className="mt-1.5 text-sm font-medium text-[var(--dim)]">
+              A proper transfer walk — already counted in the total above.
+            </p>
+          )}
         </div>
       </li>
     );
   }
+  const nextWalkLabel = immediateNextLeg?.kind === "walk"
+    ? walkLegLabel(immediateNextLeg, nextLeg, destinationName, dn)
+    : null;
   if (leg.kind === "metro") {
     const lineColor = METRO_LINE_COLORS[leg.metroLine ?? ""] ?? "#2563eb";
     return (
@@ -1423,6 +1445,12 @@ function LegRow({ leg, isFirstBus, alsoRoutes, display, nextLeg }: {
               Board the <strong className="text-white">{metroLineName(leg.metroLine)}</strong> metro
               heading towards <span title={leg.towards ?? undefined}>{dn(leg.towards)}</span>.
             </p>
+            {(leg.firstWaitMin ?? 0) > 0 && leg.serviceFirstMin !== null && (
+              <p className="tnum mt-1.5 text-sm font-semibold leading-relaxed text-[var(--signal)]">
+                First train ~{fmtClockMin(leg.serviceFirstMin)} · ~{leg.firstWaitMin} min wait —
+                counted in the total above.
+              </p>
+            )}
             {leg.boardLat !== null && leg.boardLon !== null && (
               <a
                 href={walkDirectionsUrl(leg.boardLat, leg.boardLon)}
@@ -1438,11 +1466,20 @@ function LegRow({ leg, isFirstBus, alsoRoutes, display, nextLeg }: {
           <p className="mt-3 text-[var(--text)]">
             Get down at <strong className="font-display font-extrabold tracking-tight" title={leg.alight ?? undefined}>{dn(leg.alight)}</strong>
             {leg.stops !== null && <span className="text-[var(--dim)]"> — count {leg.stops} {leg.stops === 1 ? "station" : "stations"} from where you board</span>}
-            {nextLeg?.kind === "metro" && (
-              <span className="text-[var(--dim)]">, then change for the {metroLineName(nextLeg.metroLine)} towards {dn(nextLeg.towards)}</span>
-            )}
-            {nextLeg?.kind === "bus" && (
-              <span className="text-[var(--dim)]">, then change for the {nextLeg.bus} bus</span>
+            {nextWalkLabel ? (
+              <span className="font-semibold text-[var(--signal)]">, then {nextWalkLabel}
+                {nextLeg?.kind === "metro" && <> for the {metroLineName(nextLeg.metroLine)} towards {dn(nextLeg.towards)}</>}
+                {nextLeg?.kind === "bus" && <> for the {nextLeg.bus} bus</>}
+              </span>
+            ) : (
+              <>
+                {nextLeg?.kind === "metro" && (
+                  <span className="text-[var(--dim)]">, then change for the {metroLineName(nextLeg.metroLine)} towards {dn(nextLeg.towards)}</span>
+                )}
+                {nextLeg?.kind === "bus" && (
+                  <span className="text-[var(--dim)]">, then change for the {nextLeg.bus} bus</span>
+                )}
+              </>
             )}
           </p>
         </div>
@@ -1492,6 +1529,12 @@ function LegRow({ leg, isFirstBus, alsoRoutes, display, nextLeg }: {
               )}</>
             )}
           </p>
+          {(leg.firstWaitMin ?? 0) > 0 && leg.serviceFirstMin !== null && (
+            <p className="tnum mt-1.5 text-sm font-semibold leading-relaxed text-[var(--signal)]">
+              First bus ~{fmtClockMin(leg.serviceFirstMin)} · ~{leg.firstWaitMin} min wait —
+              counted in the total above.
+            </p>
+          )}
           {leg.boardLat !== null && leg.boardLon !== null && (
             <a
               href={walkDirectionsUrl(leg.boardLat, leg.boardLon)}
@@ -1508,7 +1551,12 @@ function LegRow({ leg, isFirstBus, alsoRoutes, display, nextLeg }: {
         <p className="mt-3 text-[var(--text)]">
           Get down at <strong className="font-display font-extrabold tracking-tight" title={leg.alight ?? undefined}>{dn(leg.alight)}</strong>
           {leg.stops !== null && <span className="text-[var(--dim)]"> — count {leg.stops} {leg.stops === 1 ? "stop" : "stops"} from where you board</span>}
-          {nextLeg?.kind === "metro" && (
+          {nextWalkLabel ? (
+            <span className="font-semibold text-[var(--signal)]">, then {nextWalkLabel}
+              {nextLeg?.kind === "metro" && <> for the {metroLineName(nextLeg.metroLine)} metro</>}
+              {nextLeg?.kind === "bus" && <> for the {nextLeg.bus} bus</>}
+            </span>
+          ) : nextLeg?.kind === "metro" && (
             <span className="text-[var(--dim)]">, then take the {metroLineName(nextLeg.metroLine)} metro from {dn(nextLeg.board)} station</span>
           )}
         </p>
@@ -1519,9 +1567,11 @@ function LegRow({ leg, isFirstBus, alsoRoutes, display, nextLeg }: {
 
 /* ---------------- Route map ----------------
    The whole route on a real map: a line through every station the bus
-   passes, traced along the roads between them (see tracePaths), a
-   tappable dot per station, and labelled pins for where to wait /
-   change / get down, so stations can be spotted at a glance. */
+   or metro passes, traced along the roads between bus stops (see
+   tracePaths) and along the track between metro stations (see
+   metro-track.ts), a tappable dot per station, and labelled pins for
+   where to wait / change / get down, so stations can be spotted at a
+   glance. */
 
 type StationKind = "start" | "wait" | "change" | "alight" | "dest" | "stop" | "you" | "nearby";
 
@@ -1541,6 +1591,9 @@ interface MapSegment {
   points: { lat: number; lng: number }[];
   kind: "bus" | "walk" | "metro";
   color?: string;
+  /** Metro line id ("red" | "blue" | "green") so the segment can be
+   *  drawn along that line's bundled track geometry. */
+  metroLine?: string | null;
 }
 
 const LEG_COLORS = ["#0da678", "#e4572e", "#7c5cd6"];
@@ -1588,13 +1641,17 @@ function RouteMap({
     [stations],
   );
 
-  // Trace each segment along real roads (bus legs by car profile, walks
-  // on foot) instead of joining the station dots with straight lines
-  // that cut across blocks. Until the trace lands — or if it fails —
-  // the straight line shows faintly so the route is never missing.
+  // Trace each segment along its real path instead of joining the
+  // station dots with straight lines that cut across blocks: bus legs
+  // along roads (car profile) and walks on foot via tracePaths, metro
+  // legs along the bundled track geometry for their line (instant and
+  // offline — see metro-track.ts). Until a road trace lands — or if it
+  // fails — the straight line shows faintly so the route is never
+  // missing; a metro leg whose track slice fails falls back to a
+  // smooth curve through its stations, drawn faintly, never a chord.
   const traceSignature = useMemo(
     () => segments
-      .map((seg) => `${seg.kind}:${seg.points.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join(";")}`)
+      .map((seg) => `${seg.kind}:${seg.metroLine ?? ""}:${seg.points.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join(";")}`)
       .join("|"),
     [segments],
   );
@@ -1627,23 +1684,30 @@ function RouteMap({
 
   const overlays = useMemo(() => {
     const usable = segments
-      .map((seg, i) => ({ seg, traced: tracedByIndex.get(i) }))
+      .map((seg, i) => {
+        if (seg.kind === "metro") {
+          const metro = metroSegmentGeometry(seg.metroLine, seg.points);
+          return { seg, geometry: metro.points, traced: metro.onTrack };
+        }
+        const traced = tracedByIndex.get(i);
+        return { seg, geometry: traced ?? seg.points, traced: traced !== undefined };
+      })
       .filter(({ seg }) => seg.points.length >= 2);
     if (usable.length === 0) return undefined;
     return [{
       id: "route-line",
       data: {
         type: "FeatureCollection",
-        features: usable.map(({ seg, traced }) => ({
+        features: usable.map(({ seg, geometry, traced }) => ({
           type: "Feature",
           properties: {
             kind: seg.kind,
             color: seg.color ?? LEG_COLORS[0],
-            traced: traced !== undefined || seg.kind === "metro",
+            traced,
           },
           geometry: {
             type: "LineString",
-            coordinates: (traced ?? seg.points).map((p) => [p.lng, p.lat]),
+            coordinates: geometry.map((p) => [p.lng, p.lat]),
           },
         })),
       },
@@ -1729,7 +1793,10 @@ function RouteMap({
       {legend}
       {anyTraced && segments.some((seg) => seg.kind === "bus") && (
         <p className="mt-1.5 text-xs text-[var(--dim)]">
-          The bus line follows the roads between stops, the way the bus actually goes.
+          The bus line follows the roads between stops, the way the bus actually goes
+          {segments.some((seg) => seg.kind === "metro")
+            ? ", and the metro line follows the track between stations."
+            : "."}
         </p>
       )}
     </div>
@@ -1741,18 +1808,32 @@ function JourneyMap({ plan, option, display }: {
   option: Option;
   display?: Map<string, string>;
 }) {
-  const { stations, segments } = useMemo(() => {
+  type StripItem =
+    | { type: "station"; stationIndex: number }
+    | {
+        type: "walk";
+        leg: Leg;
+        label: string;
+        fullLabel: string;
+        targetStationIndex: number | null;
+      };
+  const { stations, segments, stripItems } = useMemo(() => {
     const dn = (name: string | null | undefined) =>
       name ? (display?.get(name) ?? shortStopName(name)) : name;
     const sts: MapStation[] = [];
     const segs: MapSegment[] = [];
+    const strip: StripItem[] = [];
     const busLegs = option.legs.filter((l) => l.kind !== "walk");
     const firstBoard = busLegs[0]?.board?.toLowerCase();
     const lastAlight = busLegs[busLegs.length - 1]?.alight?.toLowerCase();
+    const pushStation = (station: MapStation) => {
+      sts.push(station);
+      strip.push({ type: "station", stationIndex: sts.length - 1 });
+    };
 
     if (plan.fromLat !== null && plan.fromLon !== null &&
         (plan.fromName ?? "").toLowerCase() !== firstBoard) {
-      sts.push({
+      pushStation({
         name: dn(plan.fromName) ?? "Start", fullName: plan.fromName ?? undefined,
         lat: plan.fromLat, lng: plan.fromLon,
         kind: "start", badge: "START", detail: "You start here",
@@ -1764,7 +1845,23 @@ function JourneyMap({ plan, option, display }: {
         ? { lat: plan.fromLat, lng: plan.fromLon } : null;
 
     let busColorIdx = 0;
-    busLegs.forEach((leg, legIdx) => {
+    let vehicleIdx = 0;
+    option.legs.forEach((leg, legIdx) => {
+      const nextVehicle =
+        option.legs.slice(legIdx + 1).find((l) => l.kind !== "walk") ?? null;
+      if (leg.kind === "walk") {
+        // The walk gets its own node in the strip, between the
+        // station you leave and the one you head to — never hidden
+        // inside a generic change marker.
+        strip.push({
+          type: "walk",
+          leg,
+          label: walkLegLabel(leg, nextVehicle, plan.toName, dn),
+          fullLabel: walkLegLabel(leg, nextVehicle, plan.toName, (n) => n),
+          targetStationIndex: null,
+        });
+        return;
+      }
       const path = leg.path.length >= 2
         ? leg.path
         : [
@@ -1773,7 +1870,10 @@ function JourneyMap({ plan, option, display }: {
             ...(leg.alight && leg.alightLat !== null && leg.alightLon !== null
               ? [{ name: leg.alight, lat: leg.alightLat, lon: leg.alightLon }] : []),
           ];
-      if (path.length === 0) return;
+      if (path.length === 0) {
+        vehicleIdx++;
+        return;
+      }
       const boardPt = path[0]!;
       if (prevPoint && (Math.abs(prevPoint.lat - boardPt.lat) > 0.0004 ||
           Math.abs(prevPoint.lng - boardPt.lon) > 0.0004)) {
@@ -1784,25 +1884,36 @@ function JourneyMap({ plan, option, display }: {
         color: leg.kind === "metro"
           ? (METRO_LINE_COLORS[leg.metroLine ?? ""] ?? "#2563eb")
           : LEG_COLORS[busColorIdx++ % LEG_COLORS.length],
+        metroLine: leg.kind === "metro" ? leg.metroLine : null,
         points: path.map((p) => ({ lat: p.lat, lng: p.lon })),
       });
+      const prevLeg = option.legs[legIdx - 1];
+      const immediateNextLeg = option.legs[legIdx + 1];
+      const arriveWalkLabel = prevLeg?.kind === "walk"
+        ? walkLegLabel(prevLeg, leg, plan.toName, dn)
+        : null;
+      const leaveWalkLabel = immediateNextLeg?.kind === "walk"
+        ? walkLegLabel(immediateNextLeg, nextVehicle, plan.toName, dn)
+        : null;
+      const thisVehicleIdx = vehicleIdx;
       path.forEach((p, i) => {
         const isBoard = i === 0;
         const isAlight = i === path.length - 1;
-        sts.push({
+        pushStation({
           name: dn(p.name) ?? p.name, fullName: p.name, lat: p.lat, lng: p.lon,
-          kind: isBoard ? (legIdx === 0 ? "wait" : "change") : isAlight ? "alight" : "stop",
-          badge: isBoard ? (legIdx === 0 ? "WAIT HERE" : "CHANGE") : isAlight ? "GET DOWN" : undefined,
+          kind: isBoard ? (thisVehicleIdx === 0 ? "wait" : "change") : isAlight ? "alight" : "stop",
+          badge: isBoard ? (thisVehicleIdx === 0 ? "WAIT HERE" : "CHANGE") : isAlight ? "GET DOWN" : undefined,
           color: leg.kind === "metro"
             ? (METRO_LINE_COLORS[leg.metroLine ?? ""] ?? "#2563eb")
             : undefined,
           detail: isBoard
-            ? `${legIdx === 0 ? "Wait here" : "Change here"} for the ${leg.kind === "metro" ? `${metroLineName(leg.metroLine)} metro` : leg.bus} towards ${dn(leg.towards) ?? "—"}`
+            ? `${thisVehicleIdx === 0 ? "Wait here" : "Change here"} for the ${leg.kind === "metro" ? `${metroLineName(leg.metroLine)} metro` : leg.bus} towards ${dn(leg.towards) ?? "—"}${arriveWalkLabel ? ` · after ${arriveWalkLabel}` : ""}`
             : isAlight
-              ? `Get down here${legIdx < busLegs.length - 1 ? `, then change for the ${busLegs[legIdx + 1]?.kind === "metro" ? `${metroLineName(busLegs[legIdx + 1]?.metroLine)} metro` : busLegs[legIdx + 1]?.bus}` : ""}`
+              ? `Get down here${leaveWalkLabel ? `, then ${leaveWalkLabel}` : thisVehicleIdx < busLegs.length - 1 ? `, then change for the ${busLegs[thisVehicleIdx + 1]?.kind === "metro" ? `${metroLineName(busLegs[thisVehicleIdx + 1]?.metroLine)} metro` : busLegs[thisVehicleIdx + 1]?.bus}` : ""}`
               : `On the ${leg.kind === "metro" ? metroLineName(leg.metroLine) : leg.bus} · ${path.length - 1 - i} ${path.length - 1 - i === 1 ? (leg.kind === "metro" ? "station" : "stop") : (leg.kind === "metro" ? "stations" : "stops")} before ${dn(leg.alight)}`,
         });
       });
+      vehicleIdx++;
       const last = path[path.length - 1]!;
       prevPoint = { lat: last.lat, lng: last.lon };
     });
@@ -1826,13 +1937,29 @@ function JourneyMap({ plan, option, display }: {
            Math.abs(prevPoint.lng - plan.toLon) > 0.0004)) {
         segs.push({ kind: "walk", points: [prevPoint, { lat: plan.toLat, lng: plan.toLon }] });
       }
-      sts.push({
+      const lastLeg = option.legs[option.legs.length - 1];
+      const arriveWalkLabel = lastLeg?.kind === "walk"
+        ? walkLegLabel(lastLeg, null, plan.toName, dn)
+        : null;
+      pushStation({
         name: dn(plan.toName) ?? "Destination", fullName: plan.toName ?? undefined,
         lat: plan.toLat, lng: plan.toLon,
-        kind: "dest", badge: "END", detail: "Your destination",
+        kind: "dest", badge: "END",
+        detail: `Your destination${arriveWalkLabel ? ` · after ${arriveWalkLabel}` : ""}`,
       });
     }
-    return { stations: sts, segments: segs };
+    // Tapping a walk node spots the station it leads to (or, for the
+    // last stretch, the destination) on the map.
+    strip.forEach((item, i) => {
+      if (item.type !== "walk") return;
+      const isStation = (
+        x: StripItem,
+      ): x is Extract<StripItem, { type: "station" }> => x.type === "station";
+      const next = strip.slice(i + 1).find(isStation);
+      const prev = strip.slice(0, i).reverse().find(isStation);
+      item.targetStationIndex = next?.stationIndex ?? prev?.stationIndex ?? null;
+    });
+    return { stations: sts, segments: segs, stripItems: strip };
   }, [plan, option, display]);
 
   const waitIndex = stations.findIndex((s) => s.kind === "wait");
@@ -1888,58 +2015,102 @@ function JourneyMap({ plan, option, display }: {
         }
       />
       {/* The journey as a metro line diagram: stations on a line, in
-          order, scrollable sideways the way the bus travels. Tapping a
-          station spots it on the map above. Every station gets an equal
-          column (at least 5.75rem, growing to fill the card when there
-          is room), so the line can end exactly at the first and last
-          station centres — half a column in from each end — instead of
-          running on past the final stop. The equal top/bottom padding
-          keeps the circles' rings clear of the scroll box edge. */}
+          order, scrollable sideways the way the bus travels, with a
+          walk node wherever a walk leg sits between two stations.
+          Tapping a station (or a walk) spots it on the map above.
+          Every item gets an equal column (at least 5.75rem, growing
+          to fill the card when there is room), so the line can end
+          exactly at the first and last centres — half a column in
+          from each end — instead of running on past the final stop.
+          The equal top/bottom padding keeps the circles' rings clear
+          of the scroll box edge, and 1rem of end padding keeps the
+          first/last labels off the viewport edges when scrolled. */}
       <div
         className="no-scrollbar mt-2 overflow-x-auto"
-        aria-label="Stations in order"
+        aria-label="Stations and walks in order"
       >
         <div
-          className="relative flex px-2 py-2.5"
-          style={{ width: `max(100%, calc(${stations.length} * 5.75rem + 1rem))` }}
+          className="relative flex px-4 py-2.5"
+          style={{ width: `max(100%, calc(${stripItems.length} * 5.75rem + 2rem))` }}
         >
           <span
             className="absolute top-[calc(0.625rem+8.5px)] h-[3px] rounded-full bg-white/70"
             style={{
-              left: `calc(0.5rem + (100% - 1rem) / ${stations.length * 2})`,
-              right: `calc(0.5rem + (100% - 1rem) / ${stations.length * 2})`,
+              left: `calc(1rem + (100% - 2rem) / ${stripItems.length * 2})`,
+              right: `calc(1rem + (100% - 2rem) / ${stripItems.length * 2})`,
             }}
             aria-hidden
           />
-          {stations.map((s, i) => {
+          {stripItems.map((item, i) => {
+            if (item.type === "walk") {
+              const isTransfer = item.leg.walkRole === "change";
+              const isSelected =
+                item.targetStationIndex !== null && selected === item.targetStationIndex;
+              return (
+                <button
+                  key={`walk-${i}`}
+                  type="button"
+                  aria-pressed={isSelected}
+                  aria-label={`${item.fullLabel}. Spot it on the map`}
+                  title={item.fullLabel}
+                  onClick={() => setSelected(item.targetStationIndex)}
+                  className="group relative flex flex-[1_0_5.75rem] flex-col items-center px-1.5 text-center"
+                >
+                  <span className="flex h-5 items-center justify-center" aria-hidden>
+                    <span
+                      className={`relative z-10 flex h-5 w-5 items-center justify-center rounded-full ring-[3px] ring-white transition-transform group-active:scale-90 ${
+                        isTransfer
+                          ? "bg-[var(--signal)] text-[var(--on-signal)]"
+                          : "bg-[var(--ink)] text-[var(--dim)]"
+                      }`}
+                    >
+                      <Footprints size={11} strokeWidth={2.75} />
+                    </span>
+                  </span>
+                  <span
+                    className={`tnum mt-2.5 line-clamp-4 min-h-[2.55rem] text-[11px] font-extrabold leading-snug ${
+                      isTransfer ? "text-[var(--signal)]" : "text-[var(--text)]"
+                    }`}
+                  >
+                    {item.label}
+                  </span>
+                  <span className="mt-auto pt-1.5 text-[8.5px] font-black uppercase leading-3 tracking-[0.08em] text-[var(--dim)]">
+                    {isTransfer ? "Transfer walk" : item.leg.walkRole === "access" ? "Walk first" : "Walk last"}
+                  </span>
+                </button>
+              );
+            }
+            const s = stations[item.stationIndex];
+            if (!s) return null;
+            const stationIndex = item.stationIndex;
             const isKey = s.kind === "wait" || s.kind === "change" || s.kind === "alight";
             return (
               <button
                 key={`${s.name}-${i}`}
                 type="button"
-                aria-pressed={selected === i}
+                aria-pressed={selected === stationIndex}
                 aria-label={`Spot ${s.fullName ?? s.name} on the map`}
                 title={s.fullName ?? s.name}
-                onClick={() => setSelected(i)}
+                onClick={() => setSelected(stationIndex)}
                 className="group relative flex flex-[1_0_5.75rem] flex-col items-center px-1.5 text-center"
               >
                 <span className="flex h-5 items-center justify-center" aria-hidden>
                   <span
                     className={`relative z-10 rounded-full transition-transform group-active:scale-90 ${
-                      selected === i || s.kind === "wait" || s.kind === "change"
+                      selected === stationIndex || s.kind === "wait" || s.kind === "change"
                         ? "h-5 w-5 bg-[var(--signal)] ring-[3px] ring-white"
                         : s.kind === "alight"
                           ? "h-5 w-5 bg-[var(--accent)] ring-[3px] ring-white"
                           : "h-3.5 w-3.5 bg-[#06382a] ring-[3px] ring-white"
                     }`}
-                    style={s.color && selected !== i && s.kind === "stop"
+                    style={s.color && selected !== stationIndex && s.kind === "stop"
                       ? { background: s.color }
                       : undefined}
                   />
                 </span>
                 <span
-                  className={`mt-2.5 line-clamp-3 min-h-[1.9rem] text-[11px] leading-snug ${
-                    selected === i
+                  className={`mt-2.5 line-clamp-4 min-h-[2.55rem] text-[11px] leading-snug ${
+                    selected === stationIndex
                       ? "font-extrabold text-[var(--signal)]"
                       : isKey
                         ? "font-bold text-[var(--text)]"
@@ -1948,7 +2119,7 @@ function JourneyMap({ plan, option, display }: {
                 >
                   {s.name}
                 </span>
-                <span className="mt-1.5 h-3 text-[9px] font-black uppercase leading-3 tracking-[0.14em] text-[var(--dim)]">
+                <span className="mt-auto pt-1.5 text-[9px] font-black uppercase leading-3 tracking-[0.14em] text-[var(--dim)]">
                   {s.kind === "wait" ? "Wait" : s.kind === "change" ? "Change" : s.kind === "alight" ? "Get down" : ""}
                 </span>
               </button>
@@ -1961,7 +2132,7 @@ function JourneyMap({ plan, option, display }: {
 }
 
 function RouteStopsMap({
-  route, towards, stops, selected, onSelect, color, segmentKind = "bus",
+  route, towards, stops, selected, onSelect, color, segmentKind = "bus", metroLine = null,
 }: {
   route: string;
   towards: string | null;
@@ -1970,6 +2141,7 @@ function RouteStopsMap({
   onSelect: (index: number | null) => void;
   color?: string;
   segmentKind?: "bus" | "metro";
+  metroLine?: string | null;
 }) {
   const { stations, segments, indexMap } = useMemo(() => {
     const display = stopDisplayNames([...stops.map((s) => s.name), towards]);
@@ -1992,10 +2164,15 @@ function RouteStopsMap({
       stations: sts,
       indexMap: idx,
       segments: sts.length >= 2
-        ? [{ kind: segmentKind, color: color ?? LEG_COLORS[0], points: sts.map((s) => ({ lat: s.lat, lng: s.lng })) }]
+        ? [{
+            kind: segmentKind,
+            color: color ?? LEG_COLORS[0],
+            metroLine: segmentKind === "metro" ? metroLine : null,
+            points: sts.map((s) => ({ lat: s.lat, lng: s.lng })),
+          }]
         : [],
     };
-  }, [route, towards, stops, color, segmentKind]);
+  }, [route, towards, stops, color, segmentKind, metroLine]);
 
   if (stations.length < 2) return null;
   const mapSelected = selected !== null ? indexMap.indexOf(selected) : -1;
@@ -2092,7 +2269,6 @@ function OptionCard({
   const [expanded, setExpanded] = useState(index === 0);
   const busLegs = option.legs.filter((l) => l.kind !== "walk");
   const firstBus = busLegs[0];
-  const firstBusLeg = option.legs.find((l) => l.kind === "bus");
   const hasMetro = busLegs.some((l) => l.kind === "metro");
   const isDirect = option.changes === 0 && busLegs.length === 1 && firstBus?.kind === "bus";
   const isWalk = busLegs.length === 0;
@@ -2104,6 +2280,7 @@ function OptionCard({
       leg.board, leg.alight, leg.towards,
       ...leg.path.map((stop) => stop.name),
     ]),
+    ...option.legs.map((leg) => leg.walkTo),
     ...option.directRoutes.map((r) => r.towards),
   ]);
   const dn = (name: string | null | undefined) =>
@@ -2111,19 +2288,47 @@ function OptionCard({
 
   const legLabel = (leg: Leg) =>
     leg.kind === "metro" ? `the ${metroLineName(leg.metroLine)} metro` : `the ${leg.bus}`;
-  const summary = isWalk
+  // Every walk leg named in the summary too, not just in the pills:
+  // a transfer trek should be impossible to miss on a collapsed card.
+  const walkLabels = option.legs.flatMap((leg, i) =>
+    leg.kind === "walk"
+      ? [walkLegLabel(
+          leg,
+          option.legs.slice(i + 1).find((l) => l.kind !== "walk") ?? null,
+          plan.toName,
+          dn,
+        )]
+      : [],
+  );
+  const walkLabelsFull = option.legs.flatMap((leg, i) =>
+    leg.kind === "walk"
+      ? [walkLegLabel(
+          leg,
+          option.legs.slice(i + 1).find((l) => l.kind !== "walk") ?? null,
+          plan.toName,
+          (n) => n,
+        )]
+      : [],
+  );
+  const walkClause = !isWalk && walkLabels.length > 0
+    ? ` Includes ${walkLabels.join("; ")}.`
+    : "";
+  const walkClauseFull = !isWalk && walkLabelsFull.length > 0
+    ? ` Includes ${walkLabelsFull.join("; ")}.`
+    : "";
+  const summary = (isWalk
     ? `It's a short hop — about ${fmtDuration(option.totalMin)} on foot.`
     : firstBus
       ? isDirect && option.directRoutes.length > 1
         ? `Wait at ${dn(firstBus.board)} and flag down any of ${option.directRoutes.map((r) => r.route).join(", ")} — they all stop at ${dn(firstBus.alight)}, even though their boards show different final destinations.`
         : `Wait at ${dn(firstBus.board)} for ${legLabel(firstBus)} towards ${dn(firstBus.towards)}${busLegs.length > 1 ? `, then ${busLegs.slice(1).map((l) => legLabel(l)).join(", then ")}` : ""}. Get down at ${dn(busLegs[busLegs.length - 1]?.alight)}.`
-      : "";
+      : "") + walkClause;
   // The aria-label keeps the full timetable names.
-  const summaryFull = isWalk || !firstBus
+  const summaryFull = (isWalk || !firstBus
     ? summary
     : isDirect && option.directRoutes.length > 1
       ? `Wait at ${firstBus.board} and flag down any of ${option.directRoutes.map((r) => r.route).join(", ")} — they all stop at ${firstBus.alight}, even though their boards show different final destinations.`
-      : `Wait at ${firstBus.board} for ${legLabel(firstBus)} towards ${firstBus.towards}. Get down at ${busLegs[busLegs.length - 1]?.alight}.`;
+      : `Wait at ${firstBus.board} for ${legLabel(firstBus)} towards ${firstBus.towards}. Get down at ${busLegs[busLegs.length - 1]?.alight}.`) + walkClauseFull;
 
   return (
     <section className={`rise-in overflow-hidden rounded-[22px] bg-[var(--surface)] ring-1 ${isDirect ? "ring-2 ring-[var(--accent)]" : "ring-[var(--border)]"}`}>
@@ -2136,7 +2341,9 @@ function OptionCard({
       >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-black uppercase tracking-[0.12em] ${isDirect || isWalk ? "bg-[var(--accent)] text-white" : "bg-white/10 text-[var(--dim)]"}`}>
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-black uppercase tracking-[0.12em] ${isDirect || isWalk ? "bg-[var(--accent)] text-white" : "bg-white/10 text-[var(--dim)]"}`}
+            >
               {(isDirect || isWalk) && <Check size={12} strokeWidth={3.5} aria-hidden />}
               {option.label}
             </span>
@@ -2155,41 +2362,101 @@ function OptionCard({
           </div>
         </div>
 
-        {isDirect && option.directRoutes.length > 0 ? (
+        {/* The whole journey in sequence: vehicle badges with each
+            walk leg as its own pill between them, so a transfer walk
+            is never hidden inside a "1 change" pill or an aggregated
+            "N min walking" total. */}
+        {option.legs.length > 0 && (
           <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
-            {option.directRoutes.map((r) => (
-              <RouteBadge key={r.route} route={r.route} big={option.directRoutes.length <= 3} />
-            ))}
-            <span className="ml-1.5 text-sm font-medium text-[var(--dim)]">
-              {option.directRoutes.length > 1 ? "any of these, no change" : "no change"}
-              {firstBus?.stops != null && ` · ${firstBus.stops} stops`}
-              {option.walkMin !== null && option.walkMin > 0 && ` · ${option.walkMin} min walking`}
-            </span>
-          </div>
-        ) : busLegs.length > 0 ? (
-          <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
-            {busLegs.map((leg, i) => (
-              <span key={i} className="flex items-center gap-1.5">
-                {i > 0 && <Repeat size={13} className="text-[var(--dim)]" aria-label="change" />}
-                {leg.kind === "metro"
-                  ? <MetroBadge line={leg.metroLine} />
-                  : <RouteBadge route={leg.bus ?? "?"} />}
+            {option.legs.map((leg, i) => {
+              if (leg.kind === "walk") {
+                return (
+                  <WalkPill
+                    key={i}
+                    transfer={leg.walkRole === "change"}
+                    label={walkLegLabel(
+                      leg,
+                      option.legs.slice(i + 1).find((l) => l.kind !== "walk") ?? null,
+                      plan.toName,
+                      dn,
+                    )}
+                  />
+                );
+              }
+              const vehicleIndex = option.legs
+                .slice(0, i)
+                .filter((l) => l.kind !== "walk").length;
+              const walkBefore = option.legs[i - 1]?.kind === "walk";
+              return (
+                <span key={i} className="flex flex-wrap items-center gap-1.5">
+                  {vehicleIndex > 0 && !walkBefore && (
+                    <Repeat size={13} className="text-[var(--dim)]" aria-label="change" />
+                  )}
+                  {isDirect && option.directRoutes.length > 0
+                    ? option.directRoutes.map((r) => (
+                        <RouteBadge
+                          key={r.route}
+                          route={r.route}
+                          big={option.directRoutes.length <= 3}
+                        />
+                      ))
+                    : leg.kind === "metro"
+                      ? <MetroBadge line={leg.metroLine} />
+                      : <RouteBadge route={leg.bus ?? "?"} />}
+                </span>
+              );
+            })}
+            {!isWalk && (
+              <span className="ml-1.5 text-sm font-medium text-[var(--dim)]">
+                {isDirect
+                  ? `${option.directRoutes.length > 1 ? "any of these, no change" : "no change"}${firstBus?.stops != null ? ` · ${firstBus.stops} stops` : ""}`
+                  : option.changes === 0
+                    ? "no change"
+                    : option.changes === 1
+                      ? "1 change"
+                      : `${option.changes} changes`}
               </span>
-            ))}
-            <span className="ml-1.5 text-sm font-medium text-[var(--dim)]">
-              {option.changes === 0 ? "no change" : option.changes === 1 ? "1 change" : `${option.changes} changes`}
-              {option.walkMin !== null && option.walkMin > 0 && ` · ${option.walkMin} min walking`}
-            </span>
+            )}
           </div>
-        ) : null}
+        )}
 
-        {firstBusLeg && (
+        {option.serviceState === "unknown" && !option.unknownDemoted && option.serviceNote ? (
+          /* Daytime unverified: a subtle tag, not an alarm — the
+             bus is probably running, the timetable just cannot
+             confirm its full service window. */
+          <p role="status" className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-left">
+            <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-extrabold text-[var(--signal)] ring-1 ring-[var(--signal)]/60">
+              <Clock size={12} strokeWidth={2.75} aria-hidden />
+              Timings unverified
+            </span>
+            <span className="text-sm font-medium leading-snug text-[var(--dim)]">
+              {option.serviceNote.replace(/^Timings unverified — /, "")}
+            </span>
+          </p>
+        ) : option.serviceNote ? (
+          <div
+            role="status"
+            className="mt-3 flex items-start gap-2.5 rounded-2xl bg-[var(--signal)]/15 px-3.5 py-3 text-left ring-1 ring-[var(--signal)]/45"
+          >
+            {option.serviceState === "last-chance" || option.serviceState === "unknown" ? (
+              <Clock size={19} strokeWidth={2.5} aria-hidden className="mt-0.5 shrink-0 text-[var(--signal)]" />
+            ) : option.serviceState === "not-started" || (option.firstServiceWaitMin ?? 0) > 0 ? (
+              <Sunrise size={19} strokeWidth={2.5} aria-hidden className="mt-0.5 shrink-0 text-[var(--signal)]" />
+            ) : (
+              <MoonStar size={19} strokeWidth={2.5} aria-hidden className="mt-0.5 shrink-0 text-[var(--signal)]" />
+            )}
+            <p className="min-w-0 text-sm font-semibold leading-snug text-[var(--text)]">
+              {option.serviceNote}
+            </p>
+          </div>
+        ) : firstBus ? (
           <ServiceNotice
             firstMin={option.serviceFirstMin}
             lastMin={option.serviceLastMin}
-            boardLabel={firstBusLeg.board ? `from ${dn(firstBusLeg.board)}` : ""}
+            boardLabel={firstBus.board ? `from ${dn(firstBus.board)}` : ""}
+            noun={firstBus.kind === "metro" ? "train" : "bus"}
           />
-        )}
+        ) : null}
         {!expanded && summary && <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">{summary}</p>}
         <p className="mt-3.5 flex items-center gap-1 text-sm font-bold text-[var(--teal)]">
           {expanded ? "Hide directions" : "Step-by-step directions"}
@@ -2221,8 +2488,10 @@ function OptionCard({
                 <span className="mt-0.5 block text-sm leading-snug text-white/85">
                   Live location alerts one {hasMetro ? "station/stop" : "stop"} before{" "}
                   {dn(busLegs[busLegs.length - 1]?.alight)}
-                  {busLegs.length > 1 ? " and at your change" : ""} — sound, voice
-                  and vibration, so you can pocket the phone.
+                  {busLegs.length > 1 ? " and at your change" : ""} —{" "}
+                  {supportsVibration(navigator)
+                    ? "sound, voice and vibration, so you can pocket the phone."
+                    : "sound and voice, so you can pocket the phone. iPhone Safari can't buzz — keep the silent switch off."}
                 </span>
               </span>
             </button>
@@ -2249,6 +2518,8 @@ function OptionCard({
                   alsoRoutes={isFirstBus && isDirect ? option.directRoutes.map((r) => r.route) : undefined}
                   display={display}
                   nextLeg={nextLeg}
+                  immediateNextLeg={option.legs[i + 1] ?? null}
+                  destinationName={plan.toName}
                 />
               );
             })}
@@ -2584,8 +2855,10 @@ function MetroLinesSection({
                   Notify me at {selectedStation}
                 </span>
                 <span className="mt-0.5 block text-sm leading-snug text-white/85">
-                  Already on this metro? Alerts one station before yours —
-                  sound, voice and vibration, on a pitch-black screen.
+                  Already on this metro? Alerts one station before yours —{" "}
+                  {supportsVibration(navigator)
+                    ? "sound, voice and vibration, on a pitch-black screen."
+                    : "sound and voice on a pitch-black screen. iPhone Safari can't buzz — keep the silent switch off."}
                 </span>
               </span>
             </button>
@@ -2599,6 +2872,7 @@ function MetroLinesSection({
             onSelect={(i) => onSelectStation(i === null ? null : (stations[i]?.name ?? null))}
             color={line.color}
             segmentKind="metro"
+            metroLine={line.id}
           />
         </div>
       )}
@@ -2711,6 +2985,26 @@ export function App() {
   const [ride, setRide] = useState<Ride | null>(null);
   const [rideInitial, setRideInitial] = useState<SavedRide | null>(null);
 
+  /* Navigator is pitch black edge to edge: the notch/status-bar area
+     must go black too, not stay the app's green. theme-color drives
+     that bar on iOS/Android; html/body background covers the safe
+     area the card doesn't paint. Restored when the ride ends. */
+  useEffect(() => {
+    if (!ride) return;
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    const prevTheme = meta?.content;
+    if (meta) meta.content = "#000000";
+    const prevHtml = document.documentElement.style.background;
+    const prevBody = document.body.style.background;
+    document.documentElement.style.background = "#000000";
+    document.body.style.background = "#000000";
+    return () => {
+      if (meta && prevTheme !== undefined) meta.content = prevTheme;
+      document.documentElement.style.background = prevHtml;
+      document.body.style.background = prevBody;
+    };
+  }, [ride]);
+
   // A ride interrupted by a reload resumes tracking on its own —
   // missing the stop because the page refreshed would defeat the point.
   useEffect(() => {
@@ -2728,7 +3022,10 @@ export function App() {
 
   const planMutation = useMutation({
     mutationFn: (args: { from: Endpoint; to: Endpoint }) =>
-      api.planJourney({ from: args.from.query, to: args.to.query }),
+      api.planJourney({
+        from: args.from.query,
+        to: args.to.query,
+      }),
     onSuccess: (data, args) => {
       setPlanResult(data);
       setPlannedFor({ from: args.from, to: args.to });
@@ -2907,10 +3204,53 @@ export function App() {
   }
 
   function startJourneyAlerts(plan: Plan, option: Option) {
-    const busLegs = option.legs.filter((l) => l.kind !== "walk");
-    if (busLegs.length === 0) return;
+    const vehicleLegs = option.legs.filter((l) => l.kind !== "walk");
+    if (vehicleLegs.length === 0) return;
+    const vehicleLabel = (l: Leg | undefined) =>
+      !l ? null : l.kind === "metro" ? `${metroLineName(l.metroLine)} metro` : l.bus;
+    /* Every leg in journey order, walks included: a transfer walk is
+       tracked as walking (never riding), and the next vehicle leg
+       stays armed behind it. Walk endpoints come from the vehicle
+       legs either side (or the journey start/destination). */
     const legs: RideLeg[] = [];
-    busLegs.forEach((leg, i) => {
+    let vehicleSeen = 0;
+    option.legs.forEach((leg, i) => {
+      const nextVehicle = option.legs.slice(i + 1).find((l) => l.kind !== "walk");
+      if (leg.kind === "walk") {
+        const prevVehicle = [...option.legs.slice(0, i)].reverse()
+          .find((l) => l.kind !== "walk");
+        const fromLat = prevVehicle?.alightLat ?? plan.fromLat;
+        const fromLon = prevVehicle?.alightLon ?? plan.fromLon;
+        const toLat = nextVehicle?.boardLat ?? plan.toLat;
+        const toLon = nextVehicle?.boardLon ?? plan.toLon;
+        if (fromLat === null || fromLon === null || toLat === null || toLon === null) return;
+        const fromName = prevVehicle?.alight ?? plan.fromName ?? "Start";
+        const toName = leg.walkTo ?? nextVehicle?.board ?? plan.toName ?? "your destination";
+        legs.push({
+          kind: "walk",
+          metroLine: null,
+          bus: "Walk",
+          towards: null,
+          board: fromName,
+          boardLat: fromLat,
+          boardLon: fromLon,
+          alight: toName,
+          alightLat: toLat,
+          alightLon: toLon,
+          path: [
+            { name: fromName, lat: fromLat, lon: fromLon },
+            { name: toName, lat: toLat, lon: toLon },
+          ],
+          alsoRoutes: [],
+          nextBus: vehicleLabel(nextVehicle),
+          nextTowards: nextVehicle?.towards ?? null,
+          nextKind: nextVehicle?.kind === "metro" ? "metro" : "bus",
+          walkM: leg.walkM,
+          walkMin: leg.walkMin,
+          walkRole: leg.walkRole,
+        });
+        return;
+      }
       if (!leg.alight || leg.alightLat === null || leg.alightLon === null) return;
       const path: RideStop[] = leg.path.length >= 2
         ? leg.path
@@ -2919,7 +3259,6 @@ export function App() {
               ? [{ name: leg.board, lat: leg.boardLat, lon: leg.boardLon }] : []),
             { name: leg.alight, lat: leg.alightLat, lon: leg.alightLon },
           ];
-      const next = busLegs[i + 1];
       legs.push({
         kind: leg.kind === "metro" ? "metro" : "bus",
         metroLine: leg.metroLine,
@@ -2932,29 +3271,28 @@ export function App() {
         alightLat: leg.alightLat,
         alightLon: leg.alightLon,
         path,
-        alsoRoutes: i === 0 && option.directRoutes.length > 1
+        alsoRoutes: vehicleSeen === 0 && option.directRoutes.length > 1
           ? option.directRoutes.map((r) => r.route)
           : [],
-        nextBus: next
-          ? next.kind === "metro" ? `${metroLineName(next.metroLine)} metro` : next.bus
-          : null,
-        nextTowards: next?.towards ?? null,
-        nextKind: next?.kind === "metro" ? "metro" : "bus",
+        nextBus: vehicleLabel(nextVehicle),
+        nextTowards: nextVehicle?.towards ?? null,
+        nextKind: nextVehicle?.kind === "metro" ? "metro" : "bus",
       });
+      vehicleSeen += 1;
     });
     if (legs.length === 0) return;
-    const finalLeg = legs[legs.length - 1]!;
+    const finalVehicle = [...legs].reverse().find((l) => l.kind !== "walk") ?? legs[legs.length - 1]!;
     beginRide(
       {
         id: `ride-${Date.now()}`,
-        title: `${plan.fromName ?? "Start"} → ${plan.toName ?? finalLeg.alight}`,
+        title: `${plan.fromName ?? "Start"} → ${plan.toName ?? finalVehicle.alight}`,
         mode: "journey",
         legs,
         startedAt: Date.now(),
       },
-      legs.length > 1
-        ? `Alerts on. I'll tell you when to get down and change, and before ${finalLeg.alight}.`
-        : `Alerts on. I'll tell you before ${finalLeg.alight}.`,
+      vehicleLegs.length > 1
+        ? `Alerts on. I'll tell you when to get down and change, and before ${finalVehicle.alight}.`
+        : `Alerts on. I'll tell you before ${finalVehicle.alight}.`,
     );
   }
 
@@ -3083,13 +3421,14 @@ export function App() {
   }
 
   /* While stop alerts run, the whole screen goes pitch black — the
-     navigator card is the only lit thing, so an OLED phone sips
-     battery with the screen kept awake. */
+     navigator card is the only lit thing, anchored at the bottom in
+     thumb reach, so an OLED phone sips battery with the screen kept
+     awake and a big phone stays usable one-handed. */
   if (ride) {
     return (
-      <div className="min-h-screen bg-black text-white">
+      <div className="flex min-h-dvh flex-col justify-end bg-black pb-safe text-white">
         <SafeAreaTopScrim backgroundColor="#000000" />
-        <main className="mx-auto w-full max-w-xl px-6 pb-safe pt-4">
+        <main className="mx-auto w-full max-w-xl px-4 pb-4 pt-4">
           <RideAlertsPanel
             key={ride.id}
             ride={ride}
@@ -3222,7 +3561,7 @@ export function App() {
                   placeholder="Add your station or location"
                   onChange={(v) => { setToText(v); if (to && v !== to.label) setTo(null); }}
                   onPick={(p) => { setTo(p); setToText(p.label); }}
-                />
+                  />
               </div>
 
               <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -3259,6 +3598,7 @@ export function App() {
 
               {geoError && <p role="alert" className="mt-3 text-sm font-semibold text-[var(--coral)]">{geoError}</p>}
               {formError && <p role="alert" className="mt-3 text-sm font-semibold text-[var(--coral)]">{formError}</p>}
+
             </section>
 
             <div className="mt-6">
@@ -3401,18 +3741,29 @@ export function App() {
                   </div>
                 )}
                 {planResult.options.length > 0 && (() => {
-                  const best = planResult.options[0];
-                  const hasDirect = planResult.options.some(
+                  // The service-window gate already ranked ended /
+                  // not-started options last, and dead-hours
+                  // unverified options below even those; none of
+                  // them ever lead, and they fold into the
+                  // collapsed sections below. A daytime unverified
+                  // option stays in the main list, tagged.
+                  const mainOptions = planResult.options.filter(
+                    (o) => o.serviceState !== "ended" && o.serviceState !== "not-started" &&
+                      !o.unknownDemoted,
+                  );
+                  const hasUnverified = planResult.options.some((o) => o.unknownDemoted);
+                  const best = mainOptions[0];
+                  const hasDirect = mainOptions.some(
                     (o) => o.changes === 0 && o.legs.some((l) => l.kind === "bus"),
                   );
                   const bestHasMetro = best?.legs.some((l) => l.kind === "metro") ?? false;
-                  const hasMetro = planResult.options.some(
+                  const hasMetro = mainOptions.some(
                     (o) => o.legs.some((l) => l.kind === "metro"),
                   );
                   const isWalk = best !== undefined && best.legs.every((l) => l.kind === "walk");
                   // The lead option is the simplest, not always the
                   // quickest on paper — say which, honestly.
-                  const bestIsQuickest = best !== undefined && planResult.options.every(
+                  const bestIsQuickest = best !== undefined && mainOptions.every(
                     (o) => (best.totalMin ?? 999) <= (o.totalMin ?? 999),
                   );
                   return (
@@ -3420,7 +3771,11 @@ export function App() {
                       <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white">
                         <Check size={12} strokeWidth={3.5} aria-hidden />
                       </span>
-                      {isWalk
+                      {!best
+                        ? hasUnverified
+                          ? "Nothing is confirmed running for this trip right now — service has ended for today, or hasn't started yet. Unverified options that may not be running are at the bottom."
+                          : "Nothing is running for this trip right now — service has ended for today, or hasn't started yet. The options below show when it resumes."
+                        : isWalk
                         ? "It's close enough to walk — the options below are there if you'd rather ride."
                         : bestHasMetro && hasDirect
                           ? bestIsQuickest
@@ -3440,15 +3795,80 @@ export function App() {
                     </p>
                   );
                 })()}
-                {planResult.options.map((option, i) => (
-                  <OptionCard
-                    key={i}
-                    plan={planResult}
-                    option={option}
-                    index={i}
-                    onStartAlerts={startJourneyAlerts}
-                  />
-                ))}
+                {planResult.options
+                  .filter((o) => o.serviceState !== "ended" && o.serviceState !== "not-started" &&
+                    !o.unknownDemoted)
+                  .map((option, i) => (
+                    <OptionCard
+                      key={i}
+                      plan={planResult}
+                      option={option}
+                      index={i}
+                      onStartAlerts={startJourneyAlerts}
+                    />
+                  ))}
+                {(() => {
+                  const endedOptions = planResult.options.filter(
+                    (o) => o.serviceState === "ended" || o.serviceState === "not-started",
+                  );
+                  if (endedOptions.length === 0) return null;
+                  const heading = endedOptions.every((o) => o.serviceState === "not-started")
+                    ? "Not running yet"
+                    : "Ended for today";
+                  const mainCount = planResult.options.filter(
+                    (o) => o.serviceState !== "ended" && o.serviceState !== "not-started" &&
+                      !o.unknownDemoted,
+                  ).length;
+                  return (
+                    <details className="rounded-[22px] bg-[var(--surface)]/60 ring-1 ring-[var(--border)]">
+                      <summary className="font-display flex cursor-pointer items-center gap-2 px-4 py-3.5 font-extrabold tracking-tight text-[var(--dim)] sm:px-5">
+                        <MoonStar size={18} strokeWidth={2.5} aria-hidden className="shrink-0 text-[var(--signal)]" />
+                        {heading}
+                        <span className="text-sm font-semibold">
+                          · {endedOptions.length} {endedOptions.length === 1 ? "option" : "options"} not running now
+                        </span>
+                      </summary>
+                      <div className="flex flex-col gap-4 px-3 pb-3 sm:px-4 sm:pb-4">
+                        {endedOptions.map((option, i) => (
+                          <OptionCard
+                            key={i}
+                            plan={planResult}
+                            option={option}
+                            index={mainCount + i}
+                            onStartAlerts={startJourneyAlerts}
+                          />
+                        ))}
+                      </div>
+                    </details>
+                  );
+                })()}
+                {(() => {
+                  const unverifiedOptions = planResult.options.filter((o) => o.unknownDemoted);
+                  if (unverifiedOptions.length === 0) return null;
+                  const mainCount = planResult.options.length - unverifiedOptions.length;
+                  return (
+                    <details className="rounded-[22px] bg-[var(--surface)]/60 ring-1 ring-[var(--border)]">
+                      <summary className="font-display flex cursor-pointer items-center gap-2 px-4 py-3.5 font-extrabold tracking-tight text-[var(--dim)] sm:px-5">
+                        <Clock size={18} strokeWidth={2.5} aria-hidden className="shrink-0 text-[var(--signal)]" />
+                        Unverified timings — may not be running
+                        <span className="text-sm font-semibold">
+                          · {unverifiedOptions.length} {unverifiedOptions.length === 1 ? "option" : "options"}
+                        </span>
+                      </summary>
+                      <div className="flex flex-col gap-4 px-3 pb-3 sm:px-4 sm:pb-4">
+                        {unverifiedOptions.map((option, i) => (
+                          <OptionCard
+                            key={i}
+                            plan={planResult}
+                            option={option}
+                            index={mainCount + i}
+                            onStartAlerts={startJourneyAlerts}
+                          />
+                        ))}
+                      </div>
+                    </details>
+                  );
+                })()}
                 {planResult.options.length > 0 && (
                   <p className="px-1 pt-1 text-xs leading-relaxed text-[var(--dim)]">
                     Ride times are estimates from the route distance at typical city speeds —
@@ -3933,8 +4353,10 @@ export function App() {
                         </span>
                         <span className="mt-0.5 block text-sm leading-snug text-white/85">
                           Already on this bus? Live location alerts one stop
-                          before yours — sound, voice and vibration, on a
-                          pitch-black screen to save battery.
+                          before yours —{" "}
+                          {supportsVibration(navigator)
+                            ? "sound, voice and vibration, on a pitch-black screen to save battery."
+                            : "sound and voice on a pitch-black screen to save battery. iPhone Safari can't buzz — keep the silent switch off."}
                         </span>
                       </span>
                     </button>
