@@ -498,19 +498,171 @@ function playAlertChime(level: AlertLevel) {
 }
 
 /* How names should be *said*, which is not always how they are
-   written: the voice spelled HITEC City out letter by letter.
-   Word-like acronyms get their spoken form, well-known initials get
-   their full name, and every remaining all-caps token (LB, ECIL,
-   KPHB, JNTU…) is spaced so it is read as letters — which is how
-   those are actually said. Display text is untouched. */
+   written: the voice spelled HITEC City out letter by letter, and
+   read Raidurg as "Ray-durg" when it is Rai-durg — Rai like rye.
+   Every metro station and the common bus stops were audited for
+   this; names whose spelling misleads an en-IN voice get a phonetic
+   respelling here (ai -> y as in rye, long aa/ee/oo marked, -guda
+   as goodaa, -pally as pully…), word-like acronyms get their spoken
+   form, well-known initials get their full name, and every remaining
+   all-caps token (LB, ECIL, KPHB, JNTU…) is spaced so it is read as
+   letters — which is how those are actually said. Plain-English
+   names (Parade Ground, Paradise, Assembly, Stadium, New Market,
+   Jubilee Hills, Victoria Memorial…) are already said right and
+   need no entry. Display text is untouched; this only feeds the
+   voice. Longest names first so "Secunderabad East" and friends
+   match whole. */
+const SPOKEN_NAMES: [RegExp, string][] = [
+  /* Acronyms and initials, expanded or letter-spaced. */
+  [/\bHITEC City\b/gi, "High-tech City"],
+  [/\bHITEC\b/gi, "High-tech"],
+  [/\bMGBS\b/gi, "Mahaatmaa Gaan-dhee Bus Station"],
+  [/\bMG Bus (?:Station|Stn)\b/gi, "Mahaatmaa Gaan-dhee Bus Station"],
+  [/\bJBS Parade Ground\b/gi, "Jubilee Bus Station Parade Ground"],
+  [/\bJBS\b/gi, "Jubilee Bus Station"],
+  [/\bRTC (?:X|Cross) Roads\b/gi, "R T C Cross Roads"],
+  [/\bLB Nagar\b/gi, "L B Nagar"],
+  [/\bL\.B\. Nagar\b/gi, "L B Nagar"],
+  [/\bSR Nagar\b/gi, "S R Nagar"],
+  [/\bS\.R\. Nagar\b/gi, "S R Nagar"],
+  [/\bAS Rao\b/gi, "A S Rao"],
+  [/\bESI\b/gi, "E S I"],
+  [/\bECIL\b/gi, "E C I L"],
+  [/\bJNTU\b/gi, "J N T U"],
+  [/\bKPHB\b/gi, "K P H B"],
+  [/\bNGRI\b/gi, "N G R I"],
+  [/\bMG\b/gi, "M G"],
+  /* Metro stations whose spelling misleads the voice. */
+  [/\bRaidurg\b/gi, "Rye-durg"],
+  [/\bSecunderabad\b/gi, "Sikundaraabaad"],
+  [/\bMiyapur\b/gi, "Mee-ya-poor"],
+  [/\bKukatpally\b/gi, "Koo-kat-pully"],
+  [/\bBalanagar\b/gi, "Baalaa-nagar"],
+  [/\bMoosapet\b/gi, "Moo-saa-pet"],
+  [/\bBharat\b/gi, "Bhaarat"],
+  [/\bErragadda\b/gi, "Erra-gudda"],
+  [/\bAmeerpet\b/gi, "Ameer-pet"],
+  [/\b(?:Punjagutta|Panjagutta)\b/gi, "Punja-gutta"],
+  [/\bIrrum Manzil\b/gi, "Eerum Munzil"],
+  [/\bKhairatabad\b/gi, "Khy-raa-taa-baad"],
+  [/\b(?:Lakdi-ka-pul|Lakdikapul)\b/gi, "Lukdee-kaa-pul"],
+  [/\bNampally\b/gi, "Naam-pully"],
+  [/\bGandhi\b/gi, "Gaan-dhee"],
+  [/\bOsmania\b/gi, "Os-maa-niyaa"],
+  [/\bMalakpet\b/gi, "Mulluk-pet"],
+  [/\b(?:Musarambagh|Mussarambagh)\b/gi, "Moo-saa-rum-baagh"],
+  [/\b(?:Dilsukhnagar|Dilsukh Nagar)\b/gi, "Dilsookh-nagar"],
+  [/\bChaitanyapuri\b/gi, "Chy-tun-yaa-poori"],
+  [/\bNagole\b/gi, "Naa-gol"],
+  [/\bUppal\b/gi, "Up-pal"],
+  [/\bHabsiguda\b/gi, "Hubsee-goodaa"],
+  [/\bTarnaka\b/gi, "Taar-naa-kaa"],
+  [/\bMettuguda\b/gi, "Mettu-goodaa"],
+  [/\bRasoolpura\b/gi, "Rasool-pooraa"],
+  [/\bPrakash\b/gi, "Prakaash"],
+  [/\bBegumpet\b/gi, "Bay-gum-pet"],
+  [/\bMadhura\b/gi, "Madhoo-raa"],
+  [/\b(?:Yusufguda|Yousufguda)\b/gi, "Yoosuf-goodaa"],
+  [/\bPeddamma Gudi\b/gi, "Ped-dum-maa Goodee"],
+  [/\b(?:Peddamma|Pedamma) Temple\b/gi, "Ped-dum-maa Temple"],
+  [/\bPeddamma\b/gi, "Ped-dum-maa"],
+  [/\bMadhapur\b/gi, "Maadha-poor"],
+  [/\bDurgam Cheruvu\b/gi, "Durgum Cheroovoo"],
+  [/\bMusheerabad\b/gi, "Moo-sheeraa-baad"],
+  [/\bChikkadpally\b/gi, "Chikkad-pully"],
+  [/\b(?:Narayanguda|Narayanaguda)\b/gi, "Naaraayan-goodaa"],
+  [/\bSultan (?:Bazaar|Bazar)\b/gi, "Sultaan Bazaar"],
+  /* Common bus stops and hubs, same treatment. */
+  [/\bKacheguda\b/gi, "Kaache-goodaa"],
+  [/\bRashtrapati Nilayam\b/gi, "Raashtrapati Nilaayam"],
+  [/\bMalkajgiri\b/gi, "Mulkaaj-giree"],
+  [/\bLalaguda\b/gi, "Laalaa-goodaa"],
+  [/\bSitaphalmandi\b/gi, "Seetaaphul-mundee"],
+  [/\bCharminar\b/gi, "Chaarminaar"],
+  [/\bMehdipatnam\b/gi, "Mehdee-putnum"],
+  [/\bTolichowki\b/gi, "Tolee-chowki"],
+  [/\bAttapur\b/gi, "Attaa-poor"],
+  [/\bRajendranagar\b/gi, "Raajendra-nagar"],
+  [/\bAbids\b/gi, "Ay-bids"],
+  [/\bBasheerbagh\b/gi, "Basheer-baagh"],
+  [/\bHimayatnagar\b/gi, "Himaayat-nagar"],
+  [/\bVidyanagar\b/gi, "Vidyaa-nagar"],
+  [/\bAmberpet\b/gi, "Umber-pet"],
+  [/\bRamanthapur\b/gi, "Raamantha-poor"],
+  [/\bBoduppal\b/gi, "Boh-duppal"],
+  [/\bPeerzadiguda\b/gi, "Peerzaadee-goodaa"],
+  [/\bKushaiguda\b/gi, "Kooshy-goodaa"],
+  [/\bAlwal\b/gi, "Aalwal"],
+  [/\bBolarum\b/gi, "Bolaarum"],
+  [/\bKompally\b/gi, "Kom-pully"],
+  [/\bJeedimetla\b/gi, "Jeedee-metlaa"],
+  [/\bQuthbullapur\b/gi, "Kutbulla-poor"],
+  [/\bSuchitra\b/gi, "Suchitraa"],
+  [/\bBowenpally\b/gi, "Boen-pully"],
+  [/\bTrimulgherry\b/gi, "Trimool-gherree"],
+  [/\bSainikpuri\b/gi, "Synik-poori"],
+  [/\bVayupuri\b/gi, "Vaayu-poori"],
+  [/\bSafilguda\b/gi, "Saafil-goodaa"],
+  [/\bAnand Bagh\b/gi, "Aanand Baagh"],
+  [/\bVanasthalipuram\b/gi, "Vanasthalee-pooram"],
+  [/\bHayathnagar\b/gi, "Hayaat-nagar"],
+  [/\b(?:Saroornagar|Saroor Nagar)\b/gi, "Saroor-nagar"],
+  [/\bChampapet\b/gi, "Champaa-pet"],
+  [/\bSaidabad\b/gi, "Sydaabaad"],
+  [/\bYakutpura\b/gi, "Yaakoot-pooraa"],
+  [/\bFalaknuma\b/gi, "Falak-noomaa"],
+  [/\bShalibanda\b/gi, "Shaalee-bandaa"],
+  [/\bBahadurpura\b/gi, "Bahaadur-pooraa"],
+  [/\bAramghar\b/gi, "Aaraam-ghar"],
+  [/\bShamshabad\b/gi, "Shamshaabaad"],
+  [/\bGachibowli\b/gi, "Gachi-baulee"],
+  [/\bKokapet\b/gi, "Kokaa-pet"],
+  [/\bNarsingi\b/gi, "Narsingee"],
+  [/\bManikonda\b/gi, "Manikondaa"],
+  [/\bPuppalguda\b/gi, "Puppal-goodaa"],
+  [/\bBanjara\b/gi, "Banjaaraa"],
+  [/\bYellareddyguda\b/gi, "Yella-reddy-goodaa"],
+  [/\bFateh\b/gi, "Futeh"],
+  [/\bBorabanda\b/gi, "Borabandaa"],
+  [/\bChandanagar\b/gi, "Chandaa-nagar"],
+  [/\bLingampally\b/gi, "Lingam-pully"],
+  [/\bHafeezpet\b/gi, "Hafeez-pet"],
+  [/\bKondapur\b/gi, "Kondaa-poor"],
+  [/\bPatny\b/gi, "Patnee"],
+  [/\bChilkalguda\b/gi, "Chilkal-goodaa"],
+  [/\bWarasiguda\b/gi, "Warasi-goodaa"],
+  [/\bNacharam\b/gi, "Naachaaram"],
+  [/\bMallapur\b/gi, "Mallaa-poor"],
+  [/\bKoti\b/gi, "Kotee"],
+  [/\bPuranapool\b/gi, "Puraanaapool"],
+];
+
 function speakable(text: string): string {
-  return text
-    .replace(/\bHITEC City\b/gi, "High-tech City")
-    .replace(/\bHITEC\b/gi, "High-tech")
-    .replace(/\bMGBS\b/g, "Mahatma Gandhi Bus Station")
-    .replace(/\bMG Bus Station\b/g, "Mahatma Gandhi Bus Station")
-    .replace(/\bJBS Parade Ground\b/g, "Jubilee Bus Station Parade Ground")
-    .replace(/\bJBS\b/g, "Jubilee Bus Station")
+  let out = text;
+  for (const [pattern, spoken] of SPOKEN_NAMES) {
+    out = out.replace(pattern, spoken);
+  }
+  return out
+    /* Stop-name shorthand the voice would mangle. */
+    .replace(/\bX Roads\b/gi, "Cross Roads")
+    .replace(/\bX Road\b/gi, "Cross Road")
+    .replace(/\bRoad No\.?\s+(?=\d)/gi, "Road number ")
+    .replace(/\bCheckpost\b/gi, "Check Post")
+    .replace(/\bStn\b/gi, "Station")
+    /* Recurring place-name endings, so stops with no entry above
+       still come out close: -pally is pully, -guda is goodaa,
+       -pur/-pura/-puram/-puri carry a long oo, -abad a long aa. */
+    .replace(/pally\b/gi, "pully")
+    .replace(/guda\b/gi, "goodaa")
+    .replace(/puram\b/gi, "pooram")
+    .replace(/pura\b/gi, "pooraa")
+    .replace(/puri\b/gi, "poori")
+    .replace(/pur\b/gi, "poor")
+    .replace(/abad\b/gi, "aabaad")
+    .replace(/bagh\b/gi, "baagh")
+    .replace(/cheruvu\b/gi, "cheroovoo")
+    .replace(/gudi\b/gi, "goodee")
+    .replace(/mandi\b/gi, "mundee")
     .replace(/\b[A-Z]{2,}\b/g, (token) => token.split("").join(" "));
 }
 
