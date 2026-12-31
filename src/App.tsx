@@ -3933,12 +3933,12 @@ export function App() {
 
             <button
               type="button"
-              aria-label="Find Bus"
+              aria-label="Find Route"
               onClick={() => findBus()}
               disabled={planMutation.isPending}
               className="font-display mt-7 w-full rounded-[18px] bg-[var(--signal)] py-4 text-xl font-extrabold text-[var(--on-signal)] transition-transform active:scale-[0.99] disabled:opacity-60"
             >
-              {planMutation.isPending ? "Finding your bus…" : "Find Bus"}
+              {planMutation.isPending ? "Finding your route…" : "Find Route"}
             </button>
 
             {planMutation.isPending && (

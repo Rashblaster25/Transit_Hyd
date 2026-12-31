@@ -24,7 +24,7 @@
 
 :root {
   /* The user's own design: deep green everywhere, bright green for the
-     active pill and go actions, amber for route tiles and Find Bus,
+     active pill and go actions, amber for route tiles and Find Route,
      thin pale outlines on cards, white text. It is a dark design in
      both system modes — the live navigator goes pitch black instead. */
   color-scheme: dark;
