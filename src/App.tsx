@@ -1935,8 +1935,6 @@ function RouteMap({
     }
     return map;
   }, [traceQuery.data]);
-  const anyTraced = tracedByIndex.size > 0;
-
   const overlays = useMemo(() => {
     const usable = segments
       .map((seg, i) => {
@@ -2046,14 +2044,6 @@ function RouteMap({
         )}
       </div>
       {legend}
-      {anyTraced && segments.some((seg) => seg.kind === "bus") && (
-        <p className="mt-1.5 text-xs text-[var(--dim)]">
-          The bus line follows the roads between stops, the way the bus actually goes
-          {segments.some((seg) => seg.kind === "metro")
-            ? ", and the metro line follows the track between stations."
-            : "."}
-        </p>
-      )}
     </div>
   );
 }
